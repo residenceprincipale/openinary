@@ -1,6 +1,7 @@
 // Transform engine
 export { TransformService } from "./services/transform.service";
 export type { TransformDefaults } from "./types";
+export type { TransformOutcome, TransformResult } from "./services/transform.service";
 
 // Video job queue
 export { VideoJobQueue, type VideoJob, type JobStatus } from "./utils/video-job-queue";
@@ -40,6 +41,7 @@ export { createQueueEventsRoute } from "./routes/queue-events";
 export { createQueueRoute } from "./routes/queue";
 export { createInvalidateRoute } from "./routes/invalidate";
 export { createRawRoute } from "./routes/raw";
+export { transformOutcome } from "./routes/delivery";
 
 // Shared utilities
 export {

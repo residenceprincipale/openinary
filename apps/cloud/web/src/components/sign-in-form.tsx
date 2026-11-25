@@ -1,5 +1,6 @@
 "use client";
 
+import { useTabTitle } from "@openinary/dashboard";
 import { useForm } from "@tanstack/react-form";
 import { Loader2 } from "lucide-react";
 import { useRouter } from "next/navigation";
@@ -9,14 +10,8 @@ import z from "zod";
 import { useTurnstile } from "@/hooks/use-turnstile";
 import { authClient } from "@/lib/auth-client";
 import { Logo } from "./logo";
+import { AuthSplit } from "@openinary/dashboard/ui/auth-split";
 import { Button } from "@openinary/dashboard/ui/button";
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "./ui/card";
 import { Input } from "@openinary/dashboard/ui/input";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "./ui/input-otp";
 import { Label } from "@openinary/dashboard/ui/label";
@@ -27,7 +22,7 @@ const ONBOARDING_ROUTE = "/get-started";
  * There is no separate sign-up route - the same email-code endpoint registers
  * a first-time visitor - so "did this just create an account?" is read off the
  * user it hands back: the row was written milliseconds ago, in the very
- * request whose response this is. Google takes the exact path instead
+ * request whose response this is. Google and GitHub take the exact path instead
  * (newUserCallbackURL, decided server-side), so this only covers the code.
  *
  * A minute of slack absorbs clock skew; a returning account is days old, and
@@ -37,45 +32,53 @@ function isFreshAccount(createdAt: Date | string) {
   return Date.now() - new Date(createdAt).getTime() < 60_000;
 }
 
-// The last-used method lives in a cookie, so it can only be read after
-// hydration - reading it during render would mismatch the server HTML.
-function useLastLoginMethod() {
-  const [method, setMethod] = useState<string | null>(null);
+// The last-used method lives in a cookie. The layout reads it on the server
+// so the first paint already greets a returning visitor; the effect only
+// catches a change made since that render.
+function useLastLoginMethod(hint: string | null) {
+  const [method, setMethod] = useState(hint);
   useEffect(() => {
     setMethod(authClient.getLastUsedLoginMethod());
   }, []);
   return method;
 }
 
-// Notification-style badge pinned to the button's top-right corner. `invert`
-// flips it for the filled Login button, which the light pill sits badly on.
+// Pill straddling the top-right edge of the method the visitor used last:
+// the Google button or the email field, both white, so it stays white too.
 function LastUsedBadge({
+  show,
   children,
-  invert,
 }: {
+  show: boolean;
   children: React.ReactNode;
-  invert?: boolean;
 }) {
+  if (!show) return children;
   return (
     <div className="relative">
       {children}
-      <span
-        className={`-top-2 pointer-events-none absolute right-2 z-10 rounded-full border px-1.5 py-0.5 font-medium text-[10px] shadow-sm ${
-          invert
-            ? "border-muted-foreground bg-primary text-primary-foreground"
-            : "border-border bg-background text-muted-foreground"
-        }`}
-      >
+      <span className="-translate-y-1/2 pointer-events-none absolute top-0 right-3 z-10 rounded-full border border-ds-border bg-white px-1.5 font-medium text-[10px]/4 text-ds-muted shadow-xs">
         Last used
       </span>
     </div>
   );
 }
 
-export function GoogleButton({
+// GitHub's Octicon mark; currentColor so it follows the button's text.
+const GITHUB_ICON = (
+  <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" aria-hidden="true">
+    <path
+      fill="currentColor"
+      d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"
+    />
+  </svg>
+);
+
+export function SocialButton({
+  provider,
   label,
   lastUsed,
 }: {
+  provider: "google" | "github";
   label: string;
   lastUsed?: boolean;
 }) {
@@ -92,7 +95,7 @@ export function GoogleButton({
           // callbackURL is relative to the auth server (:3000); redirect back
           // to this web app's origin (:3001) instead.
           {
-            provider: "google",
+            provider,
             callbackURL: window.location.origin,
             // Only used when the callback actually created the account, so
             // returning users still land on their library.
@@ -109,6 +112,11 @@ export function GoogleButton({
     >
       {loading ? (
         <Loader2 className="animate-spin" aria-label="Loading" />
+      ) : provider === "github" ? (
+        <>
+          {GITHUB_ICON}
+          {label}
+        </>
       ) : (
         <>
           <svg
@@ -138,14 +146,14 @@ export function GoogleButton({
       )}
     </Button>
   );
-  return lastUsed ? <LastUsedBadge>{button}</LastUsedBadge> : button;
+  return <LastUsedBadge show={!!lastUsed}>{button}</LastUsedBadge>;
 }
 
 export function AuthSeparator() {
   return (
     <div className="relative text-center text-sm after:absolute after:inset-0 after:top-1/2 after:z-0 after:flex after:items-center after:border-border after:border-t">
-      <span className="relative z-10 bg-(--ds-modal-bg) px-2 text-ds-faint text-xs">
-        Or continue with
+      <span className="relative z-10 bg-ds-panel px-2 text-ds-faint text-xs">
+        or
       </span>
     </div>
   );
@@ -175,13 +183,18 @@ export function AuthFooter() {
   );
 }
 
-export default function SignInForm() {
+export default function SignInForm({
+  lastMethodHint = null,
+}: {
+  lastMethodHint?: string | null;
+}) {
   const router = useRouter();
   const captcha = useTurnstile();
-  const lastMethod = useLastLoginMethod();
+  const lastMethod = useLastLoginMethod(lastMethodHint);
   // The address the code went to. Empty = still on the email step; no valid
   // email is ever "", so it doubles as the step flag.
   const [sentTo, setSentTo] = useState("");
+  useTabTitle(`${sentTo ? "Check your email" : "Sign in"} · Openinary Cloud`);
 
   // One form across both steps: same submit button, and the email is still
   // there when the code comes back. useForm re-applies these options on every
@@ -262,78 +275,138 @@ export default function SignInForm() {
   };
 
   return (
-    <div className="flex min-h-svh flex-col items-center justify-center gap-6 bg-ds-panel px-4 py-10 text-ds-text">
-      <div className="ds-rise flex w-full max-w-[420px] flex-col gap-6">
-        <a
-          href="https://www.openinary.dev"
-          className="self-center text-foreground"
-        >
-          <Logo className="h-6 w-auto" />
-        </a>
+    <AuthSplit>
+      <div className="flex flex-1 flex-col items-center justify-center gap-6 px-4 py-10">
+        <div className="flex w-full max-w-[356px] flex-col gap-6">
+          <a
+            href="https://www.openinary.dev"
+            className="mb-10 self-center text-foreground"
+          >
+            <Logo className="h-6 w-auto" />
+          </a>
 
-        <Card className="ds-modal gap-6 border-0 py-6 sm:py-8 [&>div]:px-6 sm:[&>div]:px-8">
-          <CardHeader>
-            {/* This page signs in *and* signs up, so it only greets someone as
+          <div>
+            <div className="text-center">
+              {/* This page signs in *and* signs up, so it only greets someone as
                 returning when the last-used cookie proves they are - otherwise
-                it stays neutral. Same cookie as the badge below, so both light
-                up together after hydration. */}
-            <CardTitle className="font-semibold text-[18px]/6 tracking-[-0.01em]">
-              {sentTo
-                ? "Check your email"
-                : lastMethod
-                  ? "Welcome back"
-                  : "Welcome to Openinary Cloud"}
-            </CardTitle>
-            <CardDescription>
-              {sentTo ? (
-                `We sent a 6-digit code to ${sentTo}`
-              ) : lastMethod ? (
-                "Continue with the method you used last time."
-              ) : (
-                <>
-                  Sign in or create your account.
-                  <br />
-                  We'll email you a 6-digit code.
-                </>
-              )}
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                void form.handleSubmit();
-              }}
-              className="grid gap-6"
-            >
-              {!sentTo && (
-                <>
-                  <GoogleButton
-                    label="Login with Google"
-                    lastUsed={lastMethod === "google"}
-                  />
+                it stays neutral. Same cookie as the badge below, read on
+                the server so the first paint is already right. */}
+              <h1 className="font-semibold text-[20px]/7 tracking-[-0.015em]">
+                {sentTo
+                  ? "Check your email"
+                  : lastMethod
+                    ? "Welcome back"
+                    : "Welcome to Openinary Cloud"}
+              </h1>
+              <p className="mt-2 text-pretty text-[14px]/5 text-ds-muted">
+                {sentTo ? (
+                  `We sent a 6-digit code to ${sentTo}`
+                ) : lastMethod ? (
+                  "Continue with the method you used last time."
+                ) : (
+                  <>
+                    Sign in or create your account.
+                    <br />
+                    We'll email you a 6-digit code.
+                  </>
+                )}
+              </p>
+            </div>
+            <div className="mt-8">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  void form.handleSubmit();
+                }}
+                className="grid gap-5"
+              >
+                {!sentTo && (
+                  <>
+                    <div className="grid gap-3">
+                      <SocialButton
+                        provider="google"
+                        label="Login with Google"
+                        lastUsed={lastMethod === "google"}
+                      />
+                      <SocialButton
+                        provider="github"
+                        label="Login with GitHub"
+                        lastUsed={lastMethod === "github"}
+                      />
+                    </div>
 
-                  <AuthSeparator />
+                    <AuthSeparator />
 
-                  <form.Field name="email">
+                    <form.Field name="email">
+                      {(field) => (
+                        <div className="grid gap-2">
+                          <Label htmlFor={field.name}>Email</Label>
+                          <LastUsedBadge show={lastMethod === "email"}>
+                            <Input
+                              id={field.name}
+                              name={field.name}
+                              type="email"
+                              autoComplete="email"
+                              placeholder="m@example.com"
+                              value={field.state.value}
+                              onBlur={field.handleBlur}
+                              onChange={(e) =>
+                                field.handleChange(e.target.value)
+                              }
+                            />
+                          </LastUsedBadge>
+                          {field.state.meta.errors.map((error) => (
+                            <p
+                              key={error?.message}
+                              className="text-destructive text-sm"
+                            >
+                              {error?.message}
+                            </p>
+                          ))}
+                        </div>
+                      )}
+                    </form.Field>
+                  </>
+                )}
+
+                {sentTo && (
+                  <form.Field name="otp">
                     {(field) => (
                       <div className="grid gap-2">
-                        <Label htmlFor={field.name}>Email</Label>
-                        <Input
+                        <Label htmlFor={field.name} className="sr-only">
+                          Code
+                        </Label>
+                        <InputOTP
                           id={field.name}
                           name={field.name}
-                          type="email"
-                          autoComplete="email"
-                          placeholder="m@example.com"
+                          maxLength={6}
+                          // Only field on this step, reached by an explicit
+                          // submit, so focus is where the user is already looking.
+                          // (autoComplete="one-time-code" is the component's own
+                          // default, which is what lets the OS offer the code.)
+                          autoFocus
+                          containerClassName="justify-center"
                           value={field.state.value}
                           onBlur={field.handleBlur}
-                          onChange={(e) => field.handleChange(e.target.value)}
-                        />
+                          onChange={(value) => {
+                            field.handleChange(value);
+                            // Submit on the last digit - typing it, or pasting
+                            // the whole code at once. Fixing a wrong code drops
+                            // back under six, so the correction re-submits too.
+                            if (value.length === 6) void form.handleSubmit();
+                          }}
+                        >
+                          <InputOTPGroup>
+                            {[0, 1, 2, 3, 4, 5].map((i) => (
+                              <InputOTPSlot key={i} index={i} />
+                            ))}
+                          </InputOTPGroup>
+                        </InputOTP>
                         {field.state.meta.errors.map((error) => (
                           <p
                             key={error?.message}
-                            className="text-destructive text-sm"
+                            className="text-center text-destructive text-sm"
                           >
                             {error?.message}
                           </p>
@@ -341,110 +414,60 @@ export default function SignInForm() {
                       </div>
                     )}
                   </form.Field>
-                </>
-              )}
+                )}
 
-              {sentTo && (
-                <form.Field name="otp">
-                  {(field) => (
-                    <div className="grid gap-2">
-                      <Label htmlFor={field.name} className="sr-only">
-                        Code
-                      </Label>
-                      <InputOTP
-                        id={field.name}
-                        name={field.name}
-                        maxLength={6}
-                        // Only field on this step, reached by an explicit
-                        // submit, so focus is where the user is already looking.
-                        // (autoComplete="one-time-code" is the component's own
-                        // default, which is what lets the OS offer the code.)
-                        autoFocus
-                        containerClassName="justify-center"
-                        value={field.state.value}
-                        onBlur={field.handleBlur}
-                        onChange={(value) => {
-                          field.handleChange(value);
-                          // Submit on the last digit - typing it, or pasting
-                          // the whole code at once. Fixing a wrong code drops
-                          // back under six, so the correction re-submits too.
-                          if (value.length === 6) void form.handleSubmit();
-                        }}
-                      >
-                        <InputOTPGroup>
-                          {[0, 1, 2, 3, 4, 5].map((i) => (
-                            <InputOTPSlot key={i} index={i} />
-                          ))}
-                        </InputOTPGroup>
-                      </InputOTP>
-                      {field.state.meta.errors.map((error) => (
-                        <p
-                          key={error?.message}
-                          className="text-center text-destructive text-sm"
-                        >
-                          {error?.message}
-                        </p>
-                      ))}
-                    </div>
-                  )}
-                </form.Field>
-              )}
-
-              {/* Stays mounted across both steps: the widget is rendered once
+                <div className="grid">
+                  {/* Stays mounted across both steps: the widget is rendered once
                   into this node, and unmounting it would leave the email step
-                  captcha-less on the way back. */}
-              <div
-                ref={captcha.containerRef}
-                className={
-                  sentTo ? "hidden" : "flex justify-center empty:hidden"
-                }
-              />
+                  captcha-less on the way back. It takes no room unless
+                  Cloudflare asks for a click. */}
+                  <div
+                    ref={captcha.containerRef}
+                    className={
+                      captcha.interactive && !sentTo
+                        ? "mb-5 flex justify-center"
+                        : "h-0 overflow-hidden"
+                    }
+                  />
 
-              <form.Subscribe>
-                {(state) => {
-                  const button = (
-                    <Button
-                      type="submit"
-                      className="w-full"
-                      disabled={!state.canSubmit || state.isSubmitting}
-                    >
-                      {state.isSubmitting ? (
-                        <Loader2
-                          className="animate-spin"
-                          aria-label="Loading"
-                        />
-                      ) : sentTo ? (
-                        "Sign in"
-                      ) : (
-                        "Send code"
-                      )}
-                    </Button>
-                  );
-                  // Only worth pointing at the email route before a code is
-                  // requested; on the code step there is nothing else to pick.
-                  return lastMethod === "email" && !sentTo ? (
-                    <LastUsedBadge invert>{button}</LastUsedBadge>
-                  ) : (
-                    button
-                  );
-                }}
-              </form.Subscribe>
+                  <form.Subscribe>
+                    {(state) => (
+                      <Button
+                        type="submit"
+                        className="w-full"
+                        disabled={!state.canSubmit || state.isSubmitting}
+                      >
+                        {state.isSubmitting ? (
+                          <Loader2
+                            className="animate-spin"
+                            aria-label="Loading"
+                          />
+                        ) : sentTo ? (
+                          "Sign in"
+                        ) : (
+                          "Send code"
+                        )}
+                      </Button>
+                    )}
+                  </form.Subscribe>
+                </div>
 
-              {sentTo && (
-                <button
-                  type="button"
-                  onClick={backToEmail}
-                  className="text-center text-muted-foreground text-sm underline underline-offset-4 hover:text-primary"
-                >
-                  Use a different email
-                </button>
-              )}
-            </form>
-          </CardContent>
-        </Card>
+                {sentTo && (
+                  <button
+                    type="button"
+                    onClick={backToEmail}
+                    className="text-center text-muted-foreground text-sm underline underline-offset-4 hover:text-primary"
+                  >
+                    Use a different email
+                  </button>
+                )}
+              </form>
+            </div>
+          </div>
 
-        <AuthFooter />
+          <AuthFooter />
+        </div>
       </div>
-    </div>
+    </AuthSplit>
   );
 }

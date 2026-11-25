@@ -2,18 +2,22 @@ import "dotenv/config";
 import { serve } from "@hono/node-server";
 import app, { startBackgroundJobs, stopBackgroundJobs } from "./index";
 import { getSharedStorage } from "./config/storage";
-import { getDb, hasAdmin } from "shared";
+import { claimSetup, getDb, hasAdmin } from "shared";
 import { getAuth } from "shared/auth";
 import { randomUUID } from "crypto";
 import { clearAllCache, logger } from "@openinary/core/light";
 import { enginePaths } from "./config/paths";
 import { initTelemetry } from "./utils/telemetry";
+import { initOtel, shutdownOtel } from "./utils/otel";
 import { deploymentMode } from "./config/mode";
 
 // In cloud mode the bucket is the cache: local files from a previous run go.
 if (getSharedStorage()) await clearAllCache(enginePaths.cache);
 
 void startBackgroundJobs();
+
+// Opt-in OpenTelemetry export (OTEL_EXPORTER_OTLP_ENDPOINT); a no-op otherwise.
+await initOtel();
 
 /**
  * First boot only: creates the admin from OPENINARY_ADMIN_* and, in API mode
@@ -49,6 +53,10 @@ async function initializeAuth() {
         "In fullstack mode you have to also configure admin credentials for generating an API key on initialization.",
       );
 
+    // /setup may be running in the dashboard at the same moment.
+    if (!claimSetup())
+      return logger.info(`Setup is already in progress or completed (${modeLabel})`);
+
     logger.info("Creating admin user...");
 
     // API mode needs a user to own the key even without configured credentials.
@@ -61,11 +69,6 @@ async function initializeAuth() {
     });
 
     if (!signUpResult) throw new Error("Creating initial user failed.");
-
-    // The first account runs the instance.
-    getDb()
-      .prepare("UPDATE user SET role = 'admin' WHERE id = ?")
-      .run(signUpResult.user.id);
 
     logger.info("Initial user created successfully!");
 
@@ -127,14 +130,15 @@ initTelemetry();
 initializeAuth();
 
 // Graceful shutdown
+// Flushes buffered metrics and delivery logs first, within a few seconds.
 process.on("SIGTERM", () => {
   logger.info("SIGTERM received, shutting down gracefully...");
   void stopBackgroundJobs();
-  process.exit(0);
+  void shutdownOtel().finally(() => process.exit(0));
 });
 
 process.on("SIGINT", () => {
   logger.info("SIGINT received, shutting down gracefully...");
   void stopBackgroundJobs();
-  process.exit(0);
+  void shutdownOtel().finally(() => process.exit(0));
 });

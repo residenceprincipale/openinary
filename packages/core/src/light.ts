@@ -35,6 +35,7 @@ export { createDownloadFolderRoute } from "./routes/download-folder";
 export { createDownloadZipRoute } from "./routes/download-zip";
 export { createInvalidateRoute } from "./routes/invalidate";
 export { createRawRoute } from "./routes/raw";
+export { transformOutcome } from "./routes/delivery";
 
 // Shared utilities
 export {

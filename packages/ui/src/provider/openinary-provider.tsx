@@ -17,6 +17,11 @@ export interface OpeninaryConfig {
   fetch: OpeninaryFetch;
   /** The API runs with DISABLE_TRANSFORMS: no /t, no video queue. */
   transformsDisabled: boolean;
+  /**
+   * Browse and download only: no upload, new folder, rename, move or delete
+   * anywhere in the package. UX only; the API refuses the writes either way.
+   */
+  readOnly: boolean;
 }
 
 export interface OpeninaryProviderProps {
@@ -31,6 +36,8 @@ export interface OpeninaryProviderProps {
    *  serializable across the RSC boundary. */
   fetch?: OpeninaryFetch;
   transformsDisabled?: boolean;
+  /** Hide every control that changes media (a read-only role). Default false. */
+  readOnly?: boolean;
   children: React.ReactNode;
 }
 
@@ -43,6 +50,7 @@ export function OpeninaryProvider({
   transformBaseUrl,
   fetch: fetchImpl,
   transformsDisabled = false,
+  readOnly = false,
   children,
 }: OpeninaryProviderProps) {
   const value = React.useMemo<OpeninaryConfig>(
@@ -57,8 +65,9 @@ export function OpeninaryProvider({
         ((input, init) =>
           globalThis.fetch(input, { credentials: "include", ...init })),
       transformsDisabled,
+      readOnly,
     }),
-    [apiBaseUrl, transformBaseUrl, fetchImpl, transformsDisabled],
+    [apiBaseUrl, transformBaseUrl, fetchImpl, transformsDisabled, readOnly],
   );
 
   return (

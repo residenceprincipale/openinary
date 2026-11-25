@@ -13,6 +13,7 @@ import { apiKeyAuth, type AuthVariables } from "../middleware/auth";
 import { getSharedStorage } from "../config/storage";
 import { enginePaths } from "../config/paths";
 import {
+  getUserAccessiblePaths,
   grantPermission,
   hasPermission,
   listPermissions,
@@ -36,8 +37,10 @@ export function createStorageExtras() {
     if (!user) {
       return c.json({ error: "Authentication required" }, 401);
     }
-    if (user.role !== "admin" && !hasPermission(folderPath, user.id)) {
-      return c.json({ error: "Insufficient permissions" }, 403);
+    if (user.role !== "admin" && getUserAccessiblePaths(user.id).length > 0) {
+      if (!hasPermission(folderPath, user.id)) {
+        return c.json({ error: "Insufficient permissions" }, 403);
+      }
     }
     return null;
   };

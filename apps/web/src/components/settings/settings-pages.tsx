@@ -4,6 +4,7 @@ import { SettingsPage, type SettingsPageEntry } from "@openinary/dashboard";
 import { AppearanceTab, StorageTab, useOpeninary } from "@openinary/ui";
 import {
   Archive,
+  Building2,
   HardDrive,
   KeyRound,
   ListVideo,
@@ -13,6 +14,7 @@ import {
   User,
   Users,
 } from "lucide-react";
+import { type Action, can } from "shared/permissions";
 
 import { ApiKeyManager } from "@/components/api-key-manager";
 import { AccountTab } from "@/components/settings/account-tab";
@@ -20,8 +22,9 @@ import { ActivityTab } from "@/components/settings/activity-tab";
 import { CachePage } from "@/components/settings/cache-page";
 import { QueuePage } from "@/components/settings/queue-page";
 import { TransformsPage } from "@/components/settings/transforms-page";
-import { UsersPage } from "@/components/settings/users-page";
-import { useSession } from "@/lib/auth-client";
+import { UsersTab } from "@/components/settings/users-tab";
+import { WorkspaceTab } from "@/components/settings/workspace-tab";
+import { useRole, useSession } from "@/lib/auth-client";
 import { Skeleton } from "skullet/react";
 
 function AccountPage() {
@@ -43,7 +46,12 @@ function AccountPage() {
   );
 }
 
-export const SETTINGS_PAGES: SettingsPageEntry[] = [
+type WebSettingsPage = SettingsPageEntry & {
+  /** What a role needs to see the page. Omitted: everyone. */
+  requires?: Action;
+};
+
+export const SETTINGS_PAGES: WebSettingsPage[] = [
   {
     value: "account",
     label: "Account",
@@ -64,6 +72,7 @@ export const SETTINGS_PAGES: SettingsPageEntry[] = [
     description: "The keys your apps use to authenticate with Openinary.",
     icon: KeyRound,
     content: ApiKeyManager,
+    requires: "apiKeys:manage",
   },
   {
     value: "storage",
@@ -104,23 +113,39 @@ export const SETTINGS_PAGES: SettingsPageEntry[] = [
     content: TransformsPage,
   },
   {
+    value: "workspace",
+    label: "Workspace",
+    description: "The name and logo everyone on this instance sees.",
+    icon: Building2,
+    content: WorkspaceTab,
+    requires: "settings:manage",
+  },
+  {
     value: "users",
     label: "Users",
-    description: "Accounts, admin roles, and folder sharing.",
+    description: "Who can sign in to this instance, and what they can do.",
     icon: Users,
-    content: UsersPage,
+    content: UsersTab,
+    requires: "users:manage",
   },
 ];
 
+/** The settings pages `role` may open. Unfiltered while the role loads. */
+export function useSettingsPages() {
+  const role = useRole();
+  return SETTINGS_PAGES.filter(
+    (page) => role === undefined || !page.requires || can(role, page.requires),
+  );
+}
+
 export function Settings({ tab }: { tab: string }) {
   const { transformsDisabled } = useOpeninary();
-  const pages = transformsDisabled
-    ? SETTINGS_PAGES.filter(
-        (page) =>
-          page.value !== "queue" &&
-          page.value !== "cache" &&
-          page.value !== "transforms",
-      )
-    : SETTINGS_PAGES;
+  const pages = useSettingsPages().filter(
+    (page) =>
+      !transformsDisabled ||
+      (page.value !== "queue" &&
+        page.value !== "cache" &&
+        page.value !== "transforms"),
+  );
   return <SettingsPage tab={tab} pages={pages} />;
 }

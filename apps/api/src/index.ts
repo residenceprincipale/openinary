@@ -2,7 +2,7 @@ import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { compress } from "hono/compress";
 import { cors } from "hono/cors";
-import { allowedOrigins, getDb } from "shared";
+import { allowedOrigins, getDb, mediaActionFor } from "shared";
 import {
   createStorageRoute,
   createDownloadRoute,
@@ -27,7 +27,8 @@ import config from "./routes/config";
 import users from "./routes/users";
 import { createStorageExtras } from "./routes/storage-extras";
 import { logDelivery, noteApiUpload } from "./middleware/activity";
-import { apiKeyAuth, type AuthVariables } from "./middleware/auth";
+import { measureDelivery } from "./middleware/metrics";
+import { apiKeyAuth, requirePermission, type AuthVariables } from "./middleware/auth";
 import { publicRateLimit } from "./middleware/rate-limit";
 import { getSharedStorage } from "./config/storage";
 import { enginePaths } from "./config/paths";
@@ -126,13 +127,17 @@ const access: StorageAccess = {
   visiblePaths(c) {
     const user = (c as Context<AuthVariables>).get("user");
     if (!user) return [];
-    return user.role === "admin" ? null : getUserAccessiblePaths(user.id);
+    // Folder shares are opt-in restrictions: a member with no share still
+    // sees the whole storage, as the role matrix promises.
+    const granted = getUserAccessiblePaths(user.id);
+    return user.role === "admin" || granted.length === 0 ? null : granted;
   },
   canWrite(c, folder) {
     const user = (c as Context<AuthVariables>).get("user");
     // No user is a presigned upload: /upload/sign checked the folder.
     if (!user) return true;
-    return user.role === "admin" || hasPermission(folder, user.id);
+    if (user.role === "admin") return true;
+    return getUserAccessiblePaths(user.id).length === 0 || hasPermission(folder, user.id);
   },
 };
 
@@ -201,11 +206,13 @@ if (!transformsDisabled) {
   app.route("/video-status", lazyProxy("/video-status", (a) => a.videoStatus));
 
   app.use("/t", publicRateLimit);
+  app.use("/t/*", measureDelivery("t"));
   app.use("/t/*", publicRateLimit);
   app.use("/t/*", logDelivery("/t"));
   app.route("/t", lazyProxy("/t", (a) => a.transform));
 
   app.use("/authenticated", publicRateLimit);
+  app.use("/authenticated/*", measureDelivery("authenticated"));
   app.use("/authenticated/*", publicRateLimit);
   app.use("/authenticated/*", logDelivery("/authenticated"));
   app.route(
@@ -219,6 +226,12 @@ if (!transformsDisabled) {
   app.route("/queue/events", lazyProxy("/queue/events", (a) => a.queueEvents));
 
   app.use("/queue/*", apiKeyAuth);
+  app.use(
+    "/queue/*",
+    requirePermission((c) =>
+      mediaActionFor(c.req.method) === "media:read" ? "media:read" : "queue:manage",
+    ),
+  );
   app.route("/queue", lazyProxy("/queue", (a) => a.queue));
 }
 
@@ -249,34 +262,44 @@ app.use(
 // presigned signature minted by POST /upload/sign, so it gets its own
 // auth handling (see presignedOrApiKeyAuth) plus public rate limiting,
 // while the other /upload/* subroutes stay strictly API-key protected.
+// Each route checks its role after authenticating; POST /upload does so in
+// the upload route, after its own auth.
+const mediaWrite = requirePermission("media:write");
+const mediaRead = requirePermission("media:read");
 app.use("/upload", publicRateLimit);
 app.use("/upload", noteApiUpload);
-app.use("/upload/sign", apiKeyAuth);
-app.use("/upload/createfolder", apiKeyAuth);
+app.use("/upload/sign", apiKeyAuth, mediaWrite);
+app.use("/upload/createfolder", apiKeyAuth, mediaWrite);
 app.route("/upload", upload);
 
 // Compression scoped to /storage (large JSON listings); not global because
 // /queue/events streams SSE and /t/* serves already-compressed media
 app.use("/storage/*", compress());
 app.use("/storage/*", apiKeyAuth);
+app.use("/storage/*", requirePermission((c) => mediaActionFor(c.req.method)));
 // Sharing and replace-file routes read the users table, so they stay here
 // and are mounted before the core storage route.
 app.route("/storage", createStorageExtras());
 app.route("/storage", storageRoute);
 
-app.use("/download-zip", apiKeyAuth);
-app.use("/download-zip/*", apiKeyAuth);
+// A POST, but it only reads.
+app.use("/download-zip", apiKeyAuth, mediaRead);
+app.use("/download-zip/*", apiKeyAuth, mediaRead);
 app.route("/download-zip", downloadZip);
 
-app.use("/invalidate/*", apiKeyAuth);
+app.use("/invalidate/*", apiKeyAuth, mediaWrite);
 app.route("/invalidate", invalidateRoute);
 
-app.use("/activity", apiKeyAuth);
-app.use("/activity/*", apiKeyAuth);
+app.use("/activity", apiKeyAuth, mediaRead);
+app.use("/activity/*", apiKeyAuth, mediaRead);
 app.route("/activity", activity);
 
+// Anyone signed in saves their own answers; the route itself ignores the
+// instance-wide workspace from anyone who may not manage settings.
 app.use("/onboarding", apiKeyAuth);
 app.use("/onboarding/*", apiKeyAuth);
+app.get("/onboarding", mediaRead);
+app.put("/onboarding/workspace", requirePermission("settings:manage"));
 app.route("/onboarding", onboarding);
 
 app.use("/cache", apiKeyAuth);
@@ -290,7 +313,7 @@ app.route("/config", config);
 // Applies apiKeyAuth itself.
 app.route("/users", users);
 
-// Applies apiKeyAuth itself.
+// Applies apiKeyAuth and its permission itself.
 app.route("/api-keys", apiKeys);
 
 // Originals at their root path (/photos/a.jpg), inline and Range-capable.

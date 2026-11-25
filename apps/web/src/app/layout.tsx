@@ -1,10 +1,11 @@
 import type { Metadata } from "next";
 import { Geist_Mono, Mona_Sans } from "next/font/google";
 import { NuqsAdapter } from 'nuqs/adapters/next/app'
-import { FieldErrors, OpeninaryProvider, Toaster } from "@openinary/ui";
+import { FieldErrors, Toaster } from "@openinary/ui";
 import { ThemeProvider } from "next-themes";
 import { QueryProvider } from "@/components/query-provider";
 import { BrandingProvider } from "@/components/branding-provider";
+import { WebOpeninaryProvider } from "@/components/web-openinary-provider";
 import "./globals.css";
 
 const monaSans = Mona_Sans({
@@ -42,7 +43,7 @@ export default function RootLayout({
             enableSystem
             disableTransitionOnChange
           >
-            <OpeninaryProvider
+            <WebOpeninaryProvider
               apiBaseUrl={process.env.NEXT_PUBLIC_API_BASE_URL || ""}
               transformBaseUrl={process.env.NEXT_PUBLIC_TRANSFORM_BASE_URL}
               transformsDisabled={process.env.DISABLE_TRANSFORMS === "true"}
@@ -52,7 +53,7 @@ export default function RootLayout({
                 <Toaster />
                 <FieldErrors />
               </BrandingProvider>
-            </OpeninaryProvider>
+            </WebOpeninaryProvider>
           </ThemeProvider>
         </QueryProvider>
       </body>

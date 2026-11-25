@@ -62,6 +62,9 @@ const API_KEY_COLUMNS = `
 
 const HOUR_MS = 3_600_000;
 
+/** app_state marker: the one-time backfill of verified password emails ran. */
+const CREDENTIAL_EMAILS_VERIFIED = "credential_emails_verified";
+
 const tableExists = (db: Db, name: string) =>
   !!db
     .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
@@ -83,8 +86,7 @@ export function migrate(db: Db): void {
         createdAt INTEGER NOT NULL,
         updatedAt INTEGER NOT NULL,
         image TEXT,
-        twoFactorEnabled INTEGER DEFAULT 0,
-        role TEXT NOT NULL DEFAULT 'user'
+        twoFactorEnabled INTEGER DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS session (
         id TEXT PRIMARY KEY,
@@ -123,7 +125,10 @@ export function migrate(db: Db): void {
       );
       CREATE TABLE IF NOT EXISTS apiKey (${API_KEY_COLUMNS});
 
-      -- Multi-user: accounts are managed by admins, so no single-user trigger.
+      -- Instances used to allow a single account. Who may join is now the
+      -- sign-in policy's job (see auth-config.ts), and what they may do is
+      -- their role's.
+      DROP TRIGGER IF EXISTS prevent_multiple_users;
 
       CREATE TABLE IF NOT EXISTS folder_permissions (
         id TEXT PRIMARY KEY,
@@ -175,27 +180,6 @@ export function migrate(db: Db): void {
       );
     `);
 
-    // Older releases allowed one account, enforced by a trigger. Multi-user
-    // instances need it gone; existing rows gain a role, first user is admin.
-    db.exec("DROP TRIGGER IF EXISTS prevent_multiple_users");
-    const hasRole = db
-      .prepare("SELECT 1 FROM pragma_table_info('user') WHERE name = 'role'")
-      .get();
-    if (!hasRole) {
-      db.exec("ALTER TABLE user ADD COLUMN role TEXT NOT NULL DEFAULT 'user'");
-    }
-    // Every instance must keep one admin (auto-created accounts, or a volume
-    // whose role column predates this release). The last-admin guard in the
-    // users route makes this a no-op on healthy multi-user instances.
-    const admins = db
-      .prepare("SELECT COUNT(*) AS count FROM user WHERE role = 'admin'")
-      .get() as { count: number };
-    if (admins.count === 0) {
-      db.exec(
-        "UPDATE user SET role = 'admin' WHERE id = (SELECT id FROM user ORDER BY createdAt ASC LIMIT 1)",
-      );
-    }
-
     // @better-auth/api-key 1.5 renamed userId to referenceId.
     const hasReferenceId = db
       .prepare(
@@ -218,6 +202,38 @@ export function migrate(db: Db): void {
       `);
     }
 
+    // Better Auth's admin plugin: roles and bans. Every account that existed
+    // before roles was its instance's only one, so it was the admin.
+    const hasColumn = (table: string, column: string) =>
+      !!db
+        .prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+        .get(table, column);
+    if (!hasColumn("user", "role")) {
+      db.exec(`
+        ALTER TABLE user ADD COLUMN role TEXT;
+        UPDATE user SET role = 'admin';
+      `);
+    }
+    if (!hasColumn("user", "banned")) db.exec("ALTER TABLE user ADD COLUMN banned INTEGER DEFAULT 0");
+    if (!hasColumn("user", "banReason")) db.exec("ALTER TABLE user ADD COLUMN banReason TEXT");
+    if (!hasColumn("user", "banExpires")) db.exec("ALTER TABLE user ADD COLUMN banExpires INTEGER");
+    if (!hasColumn("session", "impersonatedBy")) {
+      db.exec("ALTER TABLE session ADD COLUMN impersonatedBy TEXT");
+    }
+
+    // The first account is the admin, however it was created (/setup,
+    // OPENINARY_ADMIN_*, or a first SSO sign-in). Done in the database since
+    // SQLite runs one write at a time, so of two sign-ups racing
+    // on an empty instance exactly one sees a count of 1.
+    db.exec(`
+      CREATE TRIGGER IF NOT EXISTS first_user_is_admin
+      AFTER INSERT ON user
+      WHEN (SELECT COUNT(*) FROM user) = 1
+      BEGIN
+        UPDATE user SET role = 'admin' WHERE id = NEW.id;
+      END;
+    `);
+
     // Older releases kept settings in two more key/value tables. Their
     // keys never overlap app_state's, so the rows move over unchanged.
     for (const legacy of ["_auth_config", "_telemetry_config"]) {
@@ -226,6 +242,20 @@ export function migrate(db: Db): void {
         INSERT OR IGNORE INTO app_state (key, value) SELECT key, value FROM ${legacy};
         DROP TABLE ${legacy};
       `);
+    }
+
+    // Password accounts were never marked verified (there is no mailer), so
+    // Better Auth won't link an SSO sign-in to them. They were all made by
+    // the instance (/setup, OPENINARY_ADMIN_* or an admin), so it vouches for
+    // them once; new ones are marked verified when created. Accounts that
+    // only have SSO keep what their provider said.
+    if (!kvGet(db, CREDENTIAL_EMAILS_VERIFIED)) {
+      db.exec(`
+        UPDATE user SET emailVerified = 1
+        WHERE emailVerified = 0
+          AND id IN (SELECT userId FROM account WHERE providerId = 'credential')
+      `);
+      kvSet(db, CREDENTIAL_EMAILS_VERIFIED, "1");
     }
 
     // An instance upgrading to counts starts them from the lines it already
@@ -241,9 +271,54 @@ export function migrate(db: Db): void {
   }).immediate();
 }
 
-/** True once at least one account exists (first-run setup is then closed). */
+/**
+ * True once setup is done, that is once any account exists (the first one is
+ * always made admin). Kept under this name for the routes that already call it.
+ */
 export function hasAdmin(db: Db = getDb()): boolean {
   return !!db.prepare("SELECT 1 FROM user LIMIT 1").get();
+}
+
+const SETUP_CLAIM = "setup_claim";
+const SETUP_CLAIM_TTL_MS = 60_000;
+
+/**
+ * Reserves the one password account setup may create, in a single statement
+ * so it holds across concurrent requests and both processes: of N sign-ups
+ * racing on an empty instance, exactly one gets true. False once any account
+ * exists. A claim whose sign-up failed frees itself after a minute.
+ */
+export function claimSetup(db: Db = getDb(), now = Date.now()): boolean {
+  const { changes } = db
+    .prepare(
+      `INSERT INTO app_state (key, value)
+       SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM user)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value
+       WHERE CAST(app_state.value AS INTEGER) < ?`,
+    )
+    .run(SETUP_CLAIM, String(now), now - SETUP_CLAIM_TTL_MS);
+  return changes === 1;
+}
+
+export interface UserAccess {
+  id: string;
+  email: string;
+  name: string;
+  role: string | null;
+  banned: boolean;
+}
+
+/** The fields every request's permission check needs, read fresh from the database. */
+export function getUserAccess(userId: string, db: Db = getDb()): UserAccess | undefined {
+  const row = db
+    .prepare("SELECT id, email, name, role, banned, banExpires FROM user WHERE id = ?")
+    .get(userId) as
+    | (Omit<UserAccess, "banned"> & { banned: number | null; banExpires: number | string | null })
+    | undefined;
+  if (!row) return undefined;
+  // A ban with an expiry ends on its own, like Better Auth's own check.
+  const banEnded = row.banExpires != null && new Date(row.banExpires).getTime() < Date.now();
+  return { id: row.id, email: row.email, name: row.name, role: row.role, banned: !!row.banned && !banEnded };
 }
 
 export function kvGet(db: Db, key: string): string | undefined {

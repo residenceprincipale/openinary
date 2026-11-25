@@ -18,6 +18,7 @@ import { getTransformDefaults } from "./utils/transform-defaults";
 import { apiKeyAuth } from "./middleware/auth";
 import { logDelivery } from "./middleware/activity";
 import { publicRateLimit } from "./middleware/rate-limit";
+import { recordVideoTranscode } from "./utils/otel";
 
 /**
  * Everything that needs sharp/ffmpeg. Imported dynamically by index.ts only
@@ -93,6 +94,7 @@ export function registerTransformRoutes(app: Hono, deps: RouteDeps) {
 }
 
 export function startVideoQueue(): void {
+  videoJobQueue.on("job:completed", recordVideoTranscode);
   videoJobQueue.start();
 }
 
