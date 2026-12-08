@@ -90,7 +90,8 @@ export function useSettingsGroups(): { label: string; items: SettingsNavItem[] }
   const canKeys = useCanManageApiKeys();
   const manages = can(role, "settings:manage");
   const admin = role === "admin";
-  const transforms = manages && !useOpeninary().transformsDisabled;
+  const { transformsDisabled } = useOpeninary();
+  const transforms = manages && !transformsDisabled;
   return [
     {
       label: "Account",
