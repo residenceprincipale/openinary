@@ -76,6 +76,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
 
   const name = path.split("/").pop() ?? path;
   const type = getMediaType(name) ?? "image";
+  const kind = /\.(mp3|wav|ogg|flac|aac|m4a)$/i.test(name) ? "audio" : /\.pdf$/i.test(name) ? "pdf" : type;
   const entry: Entry = { path, name, kind: "file" };
   const url = act.urlOf(path);
   // Read from the original only once Info is open: it is the one tab that needs the whole file's header.
@@ -109,7 +110,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
   const onScroll = useScrollingFlag();
   // While the metadata loads, sample values stand in under the skeletons.
   const m = meta.isLoading ? SAMPLE_META : meta.data;
-  const sub = [type === "video" ? "Video" : "Image", m?.size != null ? fmtSize(m.size) : null, extOf(name).toUpperCase()]
+  const sub = [{ video: "Video", image: "Image", audio: "Audio", pdf: "PDF" }[kind], m?.size != null ? fmtSize(m.size) : null, extOf(name).toUpperCase()]
     .filter(Boolean)
     .join(" / ");
 
@@ -124,7 +125,13 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
       <div className="tray nohead">
         <div className="tb stage as-stage">
           {/* The grid's and the list's own preview, videos included: a still, never a player. */}
-          <Thumb key={path} src={act.thumbOf(path, type)} type={type} big />
+          {kind === "audio" ? (
+            <audio key={path} controls preload="metadata" src={url ?? undefined} style={{ width: "90%" }} />
+          ) : kind === "pdf" ? (
+            <iframe key={path} title={name} src={url ?? undefined} style={{ width: "100%", height: 360, border: 0 }} />
+          ) : (
+            <Thumb key={path} src={act.thumbOf(path, type)} type={type} big />
+          )}
         </div>
       </div>
       <div className="as-title">
@@ -181,11 +188,18 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
         label="Detail tabs"
         value={tab}
         onChange={pick}
-        options={[
-          ["deliver", "Deliver"],
-          ["transform", "Transform"],
-          ["info", "Info"],
-        ]}
+        options={
+          kind === "pdf"
+            ? [
+                ["deliver", "Deliver"],
+                ["info", "Info"],
+              ]
+            : [
+                ["deliver", "Deliver"],
+                ["transform", "Transform"],
+                ["info", "Info"],
+              ]
+        }
       />
       <div key={tab} ref={tabScroll.content} className="as-tab" data-dir={dir ?? undefined}>
         {tab === "deliver" ? (
@@ -210,6 +224,10 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
               </Section>
             )}
           </>
+        ) : tab === "transform" && kind === "audio" ? (
+          <Section title="Audio">
+            <AudioTransform base={base} path={path} tab={codeTab} onTab={setCodeTab} />
+          </Section>
         ) : tab === "transform" ? (
           <>
             <Section title="Ready-made URLs">
@@ -604,5 +622,40 @@ function InfoGroup({ title, children }: { title: string; children: React.ReactNo
       <div className="as-ig-h">{title}</div>
       <dl className="kv">{children}</dl>
     </div>
+  );
+}
+
+const AUDIO_FORMATS = ["mp3", "m4a", "aac", "ogg", "wav", "flac"] as const;
+
+function AudioTransform({ base, path, tab, onTab }: { base: string | null; path: string; tab: CodeTab; onTab: (t: CodeTab) => void }) {
+  const [format, setFormat] = useState<(typeof AUDIO_FORMATS)[number]>("mp3");
+  const [p, setP] = useState({ q: "128", v: "", so: "", eo: "" });
+  const toks = [
+    p.so && `so_${p.so}`,
+    p.eo && `eo_${p.eo}`,
+    p.v && `v_${p.v}`,
+    p.q && `q_${p.q}`,
+    `f_${format}`,
+  ].filter((t): t is string => !!t);
+  const field = (k: keyof typeof p, label: string) => (
+    <div style={{ flex: 1 }}>
+      <label className="lbl">{label}</label>
+      <div className="input as-field">
+        <input className="v31-bare" inputMode="decimal" value={p[k]} onChange={(e) => setP({ ...p, [k]: e.target.value.replace(/[^\d.]/g, "") })} />
+      </div>
+    </div>
+  );
+  const tag = (u: string) => `<audio controls src="${u}"></audio>`;
+  return (
+    <>
+      <Seg label="Format" value={format} onChange={setFormat} options={AUDIO_FORMATS} />
+      <div style={{ display: "flex", gap: 8, margin: "12px 0" }}>
+        {field("q", "Bitrate (kbps)")}
+        {field("v", "Volume (%)")}
+        {field("so", "Start (s)")}
+        {field("eo", "End (s)")}
+      </div>
+      <UrlCard id="asset-audio-url" base={base} toks={toks} path={path} tab={tab} onTab={onTab} snippets={(u) => ({ next: tag(u), react: tag(u), html: tag(u) })} />
+    </>
   );
 }
