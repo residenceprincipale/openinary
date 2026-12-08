@@ -198,8 +198,9 @@ export function AppTopBar() {
   const page = pageOf(pathname, UPLOADER_HREF, groups.flatMap((g) => g.items));
   // The query may already hold data on the client's first render: wait for hydration.
   const hydrated = useHydrated();
-  const ws = useOnboardingState().data?.workspace;
-  const workspace = hydrated ? ws : undefined;
+  const state = useOnboardingState().data;
+  const loaded = hydrated && state !== undefined;
+  const workspace = loaded ? state.workspace : undefined;
   // Until it loads, the name seen last visit: the crumbs after it hold still.
   const lastName = useSyncExternalStore(
     () => () => {},
@@ -220,7 +221,7 @@ export function AppTopBar() {
       width={240}
       trigger={
         <Crumb cur aria-haspopup="menu" aria-label={short ? wsName : undefined}>
-          <CrumbLabel id={short ? "crumb-ws-short" : "crumb-ws"} loading={!workspace}>
+          <CrumbLabel id={short ? "crumb-ws-short" : "crumb-ws"} loading={!loaded}>
             <WsLogo name={wsName} logo={workspace?.logo} />
             {!short && <span className="trunc">{wsName}</span>}
           </CrumbLabel>

@@ -53,8 +53,8 @@ export function useAssetActions() {
     transformBaseUrl === null
       ? null
       : toAbsoluteUrl(`${transformBaseUrl}${transformsDisabled ? "" : "/t"}/${encodePath(path)}`);
-  const thumbOf = (path: string, type: "image" | "video", size: "preview" | "square" = "preview") => {
-    if (transformBaseUrl === null) return "";
+  const thumbOf = (path: string, type: "image" | "video" | "file", size: "preview" | "square" = "preview") => {
+    if (transformBaseUrl === null || type === "file") return "";
     if (transformsDisabled) return type === "image" ? `${transformBaseUrl}/${encodePath(path)}` : "";
     return `${transformBaseUrl}/t/${dashboardThumbSegment(type, size)}/${encodePath(path)}`;
   };

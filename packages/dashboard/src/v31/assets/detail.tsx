@@ -76,7 +76,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
 
   const name = path.split("/").pop() ?? path;
   const type = getMediaType(name) ?? "image";
-  const kind = /\.(mp3|wav|ogg|flac|aac|m4a)$/i.test(name) ? "audio" : /\.pdf$/i.test(name) ? "pdf" : type;
+  const kind = /\.(mp3|wav|ogg|flac|aac|m4a)$/i.test(name) ? "audio" : /\.pdf$/i.test(name) ? "pdf" : (getMediaType(name) ?? "file");
   const entry: Entry = { path, name, kind: "file" };
   const url = act.urlOf(path);
   // Read from the original only once Info is open: it is the one tab that needs the whole file's header.
@@ -110,7 +110,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
   const onScroll = useScrollingFlag();
   // While the metadata loads, sample values stand in under the skeletons.
   const m = meta.isLoading ? SAMPLE_META : meta.data;
-  const sub = [{ video: "Video", image: "Image", audio: "Audio", pdf: "PDF" }[kind], m?.size != null ? fmtSize(m.size) : null, extOf(name).toUpperCase()]
+  const sub = [{ video: "Video", image: "Image", audio: "Audio", pdf: "PDF", file: "File" }[kind], m?.size != null ? fmtSize(m.size) : null, extOf(name).toUpperCase()]
     .filter(Boolean)
     .join(" / ");
 
@@ -130,7 +130,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
           ) : kind === "pdf" ? (
             <iframe key={path} title={name} src={url ?? undefined} style={{ width: "100%", height: 360, border: 0 }} />
           ) : (
-            <Thumb key={path} src={act.thumbOf(path, type)} type={type} big />
+            <Thumb key={path} src={act.thumbOf(path, kind)} type={kind} big />
           )}
         </div>
       </div>
@@ -189,7 +189,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
         value={tab}
         onChange={pick}
         options={
-          kind === "pdf" || transformsDisabled
+          kind === "pdf" || kind === "file" || transformsDisabled
             ? [
                 ["deliver", "Deliver"],
                 ["info", "Info"],

@@ -233,7 +233,7 @@ export function deliveryUrl(base: string, seg: string, path: string) {
 }
 
 export function thumbUrl(base: string | null, f: StorageFile) {
-  return base ? deliveryUrl(base, dashboardThumbSegment(f.type, "square"), f.path) : "";
+  return base && f.type !== "file" ? deliveryUrl(base, dashboardThumbSegment(f.type, "square"), f.path) : "";
 }
 
 /** A small preview of a file, its type icon when the thumbnail isn't there. */

@@ -16,7 +16,7 @@ export type StorageFile = {
   id: string;
   name: string;
   path: string;
-  type: MediaType;
+  type: MediaType | "file";
   size?: number;
   mtime?: string;
 };

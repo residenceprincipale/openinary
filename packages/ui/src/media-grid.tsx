@@ -74,7 +74,7 @@ import { CreateFolderButtonWithDialog } from "./components/create-folder-button-
 import { UploadSection } from "./components/upload-section";
 import { CreateFolderSection } from "./components/create-folder-section";
 import { BulkActionBarContent } from "./components/bulk-action-bar";
-import type { MediaFile } from "./types";
+import type { MediaFile, MediaType, StorageFile } from "./types";
 
 const MIME_TYPES: Record<string, string> = {
   jpg: "image/jpeg",
@@ -464,7 +464,10 @@ function MediaGridBody({
 
   const { data: level, error } = useStorageLevel(currentDir);
   const folders = useMemo(() => level?.folders ?? [], [level]);
-  const files = useMemo(() => level?.files ?? [], [level]);
+  const files = useMemo(
+    () => (level?.files ?? []).filter((f): f is StorageFile & { type: MediaType } => f.type !== "file"),
+    [level],
+  );
 
   const effectiveColumns = sidebarOpen ? Math.max(2, columns - 1) : columns;
 

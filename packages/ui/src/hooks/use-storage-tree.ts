@@ -36,9 +36,7 @@ export function useStorageLevel(path: string) {
 
       const files: StorageFile[] = [];
       for (const file of json.files) {
-        const type = getMediaType(file.name);
-        if (!type) continue;
-        files.push({ id: file.path, type, ...file });
+        files.push({ id: file.path, type: getMediaType(file.name) ?? "file", ...file });
       }
 
       return { path: json.path, folders: json.folders, files };
