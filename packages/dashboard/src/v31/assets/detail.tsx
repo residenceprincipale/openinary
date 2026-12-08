@@ -59,7 +59,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
   const closeSheet = useSheetClose();
   const { useSearchParam } = useDashboard();
   const [, setAsset] = useSearchParam("asset");
-  const { apiBaseUrl, fetch, readOnly } = useOpeninary();
+  const { apiBaseUrl, fetch, readOnly, transformsDisabled } = useOpeninary();
   const act = useAssetActions();
   const [tab, setTab] = useState<Tab>("deliver");
   // The content slides in from the side the pill moves toward.
@@ -189,7 +189,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
         value={tab}
         onChange={pick}
         options={
-          kind === "pdf"
+          kind === "pdf" || transformsDisabled
             ? [
                 ["deliver", "Deliver"],
                 ["info", "Info"],
@@ -206,6 +206,7 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
           <>
             <Section title="Delivery URL">
               <UrlCard
+                raw={transformsDisabled}
                 id="asset-url"
                 base={base}
                 toks={[]}
@@ -214,11 +215,13 @@ export function AssetDetail({ path, onClose }: { path: string; onClose: () => vo
                 onTab={setCodeTab}
                 snippets={(u) => (type === "video" ? videoSnippets(u, false) : imageSnippets(u, media.data ? { w: media.data.w, h: media.data.h } : null))}
               />
-              <p className="f as-note">
-                The original, as uploaded. Add a transformation after <span className="mono">/t/</span> to resize, crop or convert it. The Transform tab has ready ones.
-              </p>
+              {!transformsDisabled && (
+                <p className="f as-note">
+                  The original, as uploaded. Add a transformation after <span className="mono">/t/</span> to resize, crop or convert it. The Transform tab has ready ones.
+                </p>
+              )}
             </Section>
-            {type === "video" && (
+            {type === "video" && !transformsDisabled && (
               <Section title="Renditions">
                 <Renditions path={path} />
               </Section>

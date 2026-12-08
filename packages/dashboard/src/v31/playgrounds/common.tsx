@@ -138,6 +138,7 @@ export function UrlCard({
   onCopied,
   disabled,
   emptyText,
+  raw,
 }: {
   /** Remembers the skeleton's shape (one per playground). */
   id: string;
@@ -151,10 +152,11 @@ export function UrlCard({
   snippets: (url: string) => Record<Exclude<CodeTab, "url">, string>;
   onCopied?: (tab: CodeTab) => void;
   disabled?: boolean;
+  raw?: boolean;
 }) {
   const { copied, copy } = useCopy();
   const ready = base && path && !disabled;
-  const url = ready ? `${base}/t/${toks.length ? `${toks.join(",")}/` : ""}${encodePath(path)}` : null;
+  const url = ready ? `${base}${raw ? "" : "/t"}/${toks.length ? `${toks.join(",")}/` : ""}${encodePath(path)}` : null;
   const text = url ? (tab === "url" ? url : snippets(url)[tab]) : null;
   const loading = !ready && !emptyText;
   const show = loading ? { base: SAMPLE_BASE, path: SAMPLE_PATH } : { base, path };

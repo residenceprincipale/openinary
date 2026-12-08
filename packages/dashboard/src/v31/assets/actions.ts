@@ -45,14 +45,19 @@ function save(href: string, name: string) {
 }
 
 export function useAssetActions() {
-  const { apiBaseUrl, transformBaseUrl, fetch } = useOpeninary();
+  const { apiBaseUrl, transformBaseUrl, fetch, transformsDisabled } = useOpeninary();
   const qc = useQueryClient();
   const refresh = () => invalidateStorage(qc);
 
   const urlOf = (path: string) =>
-    transformBaseUrl === null ? null : toAbsoluteUrl(`${transformBaseUrl}/t/${encodePath(path)}`);
-  const thumbOf = (path: string, type: "image" | "video", size: "preview" | "square" = "preview") =>
-    transformBaseUrl === null ? "" : `${transformBaseUrl}/t/${dashboardThumbSegment(type, size)}/${encodePath(path)}`;
+    transformBaseUrl === null
+      ? null
+      : toAbsoluteUrl(`${transformBaseUrl}${transformsDisabled ? "" : "/t"}/${encodePath(path)}`);
+  const thumbOf = (path: string, type: "image" | "video", size: "preview" | "square" = "preview") => {
+    if (transformBaseUrl === null) return "";
+    if (transformsDisabled) return type === "image" ? `${transformBaseUrl}/${encodePath(path)}` : "";
+    return `${transformBaseUrl}/t/${dashboardThumbSegment(type, size)}/${encodePath(path)}`;
+  };
 
   const copy = async (text: string, what: string) => {
     try {

@@ -4,7 +4,7 @@ import { Palette, Shell } from "@openinary/dashboard";
 import { usePathname, useRouter } from "next/navigation";
 import { Suspense, useEffect } from "react";
 
-import { AppSidebar, AppTopBar, CLIENT_PAGES, UPLOADER_HREF, useSettingsGroups } from "@/components/sidebar/app-sidebar";
+import { AppSidebar, AppTopBar, UPLOADER_HREF, useClientPages, useSettingsGroups } from "@/components/sidebar/app-sidebar";
 import { useSession } from "@/lib/auth-client";
 
 /**
@@ -26,6 +26,7 @@ function Frame({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const { data: session, isPending } = useSession();
   const groups = useSettingsGroups();
+  const pages = useClientPages();
 
   // The middleware turns away requests without a session cookie; this
   // catches one that is there but no longer valid.
@@ -38,7 +39,7 @@ function Frame({ children }: { children: React.ReactNode }) {
       <Shell sidebar={<AppSidebar />} top={<AppTopBar />}>
         {children}
       </Shell>
-      <Palette uploaderHref={UPLOADER_HREF} settings={groups.flatMap((g) => g.items)} pages={CLIENT_PAGES} />
+      <Palette uploaderHref={UPLOADER_HREF} settings={groups.flatMap((g) => g.items)} pages={pages} />
     </>
   );
 }

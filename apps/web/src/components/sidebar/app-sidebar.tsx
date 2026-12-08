@@ -23,6 +23,7 @@ import {
   useHydrated,
   WsLogo,
 } from "@openinary/dashboard";
+import { useOpeninary } from "@openinary/ui";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Skeleton } from "skullet/react";
@@ -38,11 +39,16 @@ import { signOut, useRole, useSession } from "@/lib/auth-client";
 
 export const UPLOADER_HREF = "/get-started/uploader";
 
-export const CLIENT_PAGES = [
+const CLIENT_PAGES = [
   { label: "Assets", group: "Pages", href: "/", icon: "assets" },
   { label: "Images", group: "Pages", href: "/get-started/images", icon: "image" },
   { label: "Videos", group: "Pages", href: "/get-started/videos", icon: "video" },
 ];
+
+export function useClientPages() {
+  const { transformsDisabled } = useOpeninary();
+  return transformsDisabled ? CLIENT_PAGES.slice(0, 1) : CLIENT_PAGES;
+}
 
 // Drawn under the account row's skeleton while the session loads, never shown.
 const SAMPLE_USER = { name: "Sample person", email: "person@example.com", image: null };
@@ -84,6 +90,7 @@ export function useSettingsGroups(): { label: string; items: SettingsNavItem[] }
   const canKeys = useCanManageApiKeys();
   const manages = can(role, "settings:manage");
   const admin = role === "admin";
+  const transforms = manages && !useOpeninary().transformsDisabled;
   return [
     {
       label: "Account",
@@ -101,8 +108,8 @@ export function useSettingsGroups(): { label: string; items: SettingsNavItem[] }
         { href: "/settings/activity", title: "Activity", icon: "activity" },
         ...(manages ? [{ href: "/settings/log-export", title: "Log export", icon: "plug2" }] : []),
         ...(manages ? [{ href: "/settings/instance", title: "Instance", icon: "server" }] : []),
-        ...(manages ? [{ href: "/settings/transforms", title: "Transforms", icon: "image" }] : []),
-        ...(manages ? [{ href: "/settings/cache", title: "Cache", icon: "db" }] : []),
+        ...(transforms ? [{ href: "/settings/transforms", title: "Transforms", icon: "image" }] : []),
+        ...(transforms ? [{ href: "/settings/cache", title: "Cache", icon: "db" }] : []),
       ],
     },
     ...(canKeys
@@ -138,6 +145,7 @@ function Account() {
 export function AppSidebar() {
   const pathname = usePathname();
   const groups = useSettingsGroups();
+  const pages = useClientPages();
   if (pathname.startsWith("/settings"))
     return <SidebarSettings backHref="/" groups={groups} account={<Account />} />;
   return (
@@ -152,7 +160,7 @@ export function AppSidebar() {
       notice={<UpdateNotice />}
       account={<Account />}
     >
-      {CLIENT_PAGES.map((p) => (
+      {pages.map((p) => (
         <NavLink key={p.href} href={p.href} icon={p.icon} exact={p.href === "/"}>
           {p.label}
         </NavLink>

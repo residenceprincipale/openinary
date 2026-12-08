@@ -171,7 +171,7 @@ export function AssetsView({
   after?: React.ReactNode;
 }) {
   const { Link, useSearchParam } = useDashboard();
-  const { readOnly } = useOpeninary();
+  const { readOnly, transformsDisabled } = useOpeninary();
   const vp = useViewport();
   const mobile = vp === "mobile";
   const act = useAssetActions();
@@ -620,9 +620,11 @@ export function AssetsView({
         <MenuItem icon="copy" disabled={!url} onSelect={() => act.copyUrls([f.path])}>
           Copy URL
         </MenuItem>
-        <MenuItem icon={video ? "video" : "image"} href={`${video ? ROUTES.videos : ROUTES.images}?asset=${encodeURIComponent(f.path)}`}>
-          {video ? "Open in Videos" : "Open in Images"}
-        </MenuItem>
+        {!transformsDisabled && (
+          <MenuItem icon={video ? "video" : "image"} href={`${video ? ROUTES.videos : ROUTES.images}?asset=${encodeURIComponent(f.path)}`}>
+            {video ? "Open in Videos" : "Open in Images"}
+          </MenuItem>
+        )}
         {url && (
           <MenuItem icon="ext" href={url} external>
             Open original

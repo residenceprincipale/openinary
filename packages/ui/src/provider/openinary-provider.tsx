@@ -20,6 +20,7 @@ export interface OpeninaryConfig {
    * anywhere in the package. UX only; the API refuses the writes either way.
    */
   readOnly: boolean;
+  transformsDisabled: boolean;
 }
 
 export interface OpeninaryProviderProps {
@@ -35,6 +36,7 @@ export interface OpeninaryProviderProps {
   fetch?: OpeninaryFetch;
   /** Hide every control that changes media (a read-only role). Default false. */
   readOnly?: boolean;
+  transformsDisabled?: boolean;
   children: React.ReactNode;
 }
 
@@ -47,6 +49,7 @@ export function OpeninaryProvider({
   transformBaseUrl,
   fetch: fetchImpl,
   readOnly = false,
+  transformsDisabled = false,
   children,
 }: OpeninaryProviderProps) {
   const value = React.useMemo<OpeninaryConfig>(
@@ -61,8 +64,9 @@ export function OpeninaryProvider({
         ((input, init) =>
           globalThis.fetch(input, { credentials: "include", ...init })),
       readOnly,
+      transformsDisabled,
     }),
-    [apiBaseUrl, transformBaseUrl, fetchImpl, readOnly],
+    [apiBaseUrl, transformBaseUrl, fetchImpl, readOnly, transformsDisabled],
   );
 
   return (

@@ -1,6 +1,7 @@
 "use client";
 
 import { OpeninaryProvider } from "@openinary/ui";
+import { useQuery } from "@tanstack/react-query";
 import { can } from "shared/permissions";
 
 import { ActiveBucketProvider, inBucket, useActiveBucket } from "@/components/active-bucket";
@@ -41,6 +42,15 @@ function BucketScopedProvider({
   const role = useRole();
   const readOnly = role !== undefined && !can(role, "media:write");
   const { bucketId } = useActiveBucket();
+  const transformsDisabled = useQuery({
+    queryKey: ["openinary", "transforms-disabled", apiBaseUrl],
+    queryFn: async () => {
+      const res = await fetch(`${apiBaseUrl}/config/server`, { credentials: "include" });
+      return res.ok ? !!(await res.json()).data?.transformsDisabled : false;
+    },
+    staleTime: Number.POSITIVE_INFINITY,
+    enabled: role !== undefined,
+  }).data;
 
   return (
     <OpeninaryProvider
@@ -49,6 +59,7 @@ function BucketScopedProvider({
       // before the bucket is appended.
       transformBaseUrl={inBucket(transformBaseUrl ?? apiBaseUrl.replace(/\/api\/?$/, ""), bucketId)}
       readOnly={readOnly}
+      transformsDisabled={transformsDisabled ?? false}
     >
       {children}
     </OpeninaryProvider>
