@@ -15,10 +15,10 @@ export const CONFIG_PATH = join(DATA_DIR, "transforms.json");
 
 export interface AppConfig {
   image: {
-    quality: number;
+    quality: number | null;
     format: string;
-    crop: string;
-    gravity: string;
+    crop: string | null;
+    gravity: string | null;
     background: string | null;
     radius: string | null;
     aspect: string | null;
@@ -51,10 +51,10 @@ export interface AppConfig {
 
 export const DEFAULT_CONFIG: AppConfig = {
   image: {
-    quality: 80,
+    quality: null,
     format: "auto",
-    crop: "fill",
-    gravity: "center",
+    crop: null,
+    gravity: null,
     background: null,
     radius: null,
     aspect: null,
@@ -112,9 +112,9 @@ export function getTransformDefaults(): TransformDefaults {
   }
   return {
     image: {
-      quality: saved.image?.quality,
-      crop: saved.image?.crop as NonNullable<TransformDefaults["image"]>["crop"],
-      gravity: saved.image?.gravity as NonNullable<TransformDefaults["image"]>["gravity"],
+      quality: saved.image?.quality ?? undefined,
+      crop: (saved.image?.crop ?? undefined) as NonNullable<TransformDefaults["image"]>["crop"],
+      gravity: (saved.image?.gravity ?? undefined) as NonNullable<TransformDefaults["image"]>["gravity"],
     },
     video: {
       quality: saved.video?.quality,

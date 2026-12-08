@@ -8,16 +8,17 @@ import { Skeleton } from "skullet/react";
 import { toast } from "sonner";
 
 type Defaults = {
-  image: { quality: number; crop: string; gravity: string };
+  image: { quality: number | null; crop: string | null; gravity: string | null };
   video: { quality: number; autoDownscale: boolean };
 };
 
 const CROPS = ["fill", "fit", "scale", "crop", "pad"];
 const GRAVITIES = ["center", "north", "south", "east", "west", "face", "auto"];
-const SAMPLE: Defaults = { image: { quality: 80, crop: "fill", gravity: "center" }, video: { quality: 60, autoDownscale: true } };
+const SAMPLE: Defaults = { image: { quality: null, crop: null, gravity: null }, video: { quality: 60, autoDownscale: true } };
+const AUTO = "Auto";
 const KEY = ["openinary", "transform-defaults"];
 
-function Pick({ label, value, options, onPick }: { label: string; value: string; options: string[]; onPick: (v: string) => void }) {
+function Pick({ label, value, options, onPick }: { label: string; value: string | null; options: string[]; onPick: (v: string | null) => void }) {
   return (
     <div className="row">
       <div className="t">
@@ -27,11 +28,14 @@ function Pick({ label, value, options, onPick }: { label: string; value: string;
         width={180}
         trigger={
           <Btn>
-            {value}
+            {value ?? AUTO}
             <I n="updown" s="xs" />
           </Btn>
         }
       >
+        <MenuItem checked={value === null} onSelect={() => onPick(null)}>
+          {AUTO}
+        </MenuItem>
         {options.map((o) => (
           <MenuItem key={o} checked={o === value} onSelect={() => onPick(o)}>
             {o}
@@ -57,7 +61,7 @@ export function TransformsTab() {
   const [saving, setSaving] = useState(false);
   const d = draft ?? saved.data ?? SAMPLE;
   const set = <K extends keyof Defaults>(k: K, patch: Partial<Defaults[K]>) => setDraft({ ...d, [k]: { ...d[k], ...patch } });
-  const quality = (n: number) => Number.isInteger(n) && n >= 1 && n <= 100;
+  const quality = (n: number | null) => n === null || (Number.isInteger(n) && n >= 1 && n <= 100);
   const valid = quality(d.image.quality) && quality(d.video.quality);
 
   const save = async () => {
@@ -91,7 +95,7 @@ export function TransformsTab() {
       }
     >
       <Skeleton loading={!saved.data && !saved.error} id="transform-defaults" label="Loading the defaults">
-        <Sec title="Images" meta="Used when a URL sets no q_, c_ or g_." />
+        <Sec title="Images" meta="Used when a URL sets no q_, c_ or g_. Auto keeps the built-in choice per format." />
         <div className="card" style={{ marginBottom: "var(--secgap)" }}>
           <div className="row sa-block" style={{ borderTop: 0 }}>
             <TextField
@@ -99,8 +103,9 @@ export function TransformsTab() {
               type="number"
               min={1}
               max={100}
-              value={d.image.quality}
-              onChange={(e) => set("image", { quality: Number(e.target.value) })}
+              placeholder="Auto (AVIF 80, WebP 85, JPEG 90)"
+              value={d.image.quality ?? ""}
+              onChange={(e) => set("image", { quality: e.target.value === "" ? null : Number(e.target.value) })}
               error={quality(d.image.quality) ? undefined : "Between 1 and 100."}
             />
           </div>
