@@ -101,6 +101,8 @@ export function useSettingsGroups(): { label: string; items: SettingsNavItem[] }
         { href: "/settings/activity", title: "Activity", icon: "activity" },
         ...(manages ? [{ href: "/settings/log-export", title: "Log export", icon: "plug2" }] : []),
         ...(manages ? [{ href: "/settings/instance", title: "Instance", icon: "server" }] : []),
+        ...(manages ? [{ href: "/settings/transforms", title: "Transforms", icon: "image" }] : []),
+        ...(manages ? [{ href: "/settings/cache", title: "Cache", icon: "db" }] : []),
       ],
     },
     ...(canKeys

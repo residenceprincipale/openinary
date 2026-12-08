@@ -6,6 +6,8 @@ import { type Action, can } from "shared/permissions";
 import { ApiKeyManager } from "@/components/api-key-manager";
 import { ActivityTab } from "@/components/settings/activity-tab";
 import { BucketsTab } from "@/components/settings/buckets-tab";
+import { CacheTab } from "@/components/settings/cache-tab";
+import { TransformsTab } from "@/components/settings/transforms-tab";
 import { InstanceTab } from "@/components/settings/instance-tab";
 import { LogExportTab } from "@/components/settings/log-export-tab";
 import {
@@ -30,6 +32,8 @@ export const SETTINGS_PAGES: { value: string; page: React.ComponentType; require
   { value: "api-keys", page: ApiKeyManager, requires: "apiKeys:manage" },
   { value: "log-export", page: LogExportTab, requires: "settings:manage" },
   { value: "instance", page: InstanceTab, requires: "settings:manage" },
+  { value: "transforms", page: TransformsTab, requires: "settings:manage" },
+  { value: "cache", page: CacheTab, requires: "settings:manage" },
 ];
 
 export function Settings({ tab }: { tab: string }) {
