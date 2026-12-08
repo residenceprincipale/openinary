@@ -31,7 +31,7 @@ import { useViewport } from "../viewport";
 import { type Entry, describe, parentOf, useAssetActions } from "./actions";
 import { AssetDetail } from "./detail";
 import { useAssetDnd } from "./dnd";
-import { ConfirmModal, MoveModal, NameModal } from "./dialogs";
+import { BatchRenameModal, ConfirmModal, MoveModal, NameModal } from "./dialogs";
 import { fmtDate, fmtSize, mimeOf } from "./format";
 import { Thumb } from "./thumb";
 import { UploadModal, useUploads } from "./upload";
@@ -46,6 +46,7 @@ type Sort = `${SortKey}-${"asc" | "desc"}`;
 type Dialog =
   | { kind: "rename"; entry: Entry }
   | { kind: "move"; entries: Entry[] }
+  | { kind: "batchrename"; entries: Entry[] }
   | { kind: "delete"; entries: Entry[]; count?: number }
   | { kind: "newfolder" };
 
@@ -1173,6 +1174,11 @@ export function AssetsView({
             Move to…
           </Btn>
         )}
+        {!readOnly && selected.length > 1 && (
+          <Btn icon="pick" onClick={() => setDialog({ kind: "batchrename", entries: selected })}>
+            Rename…
+          </Btn>
+        )}
         <Btn icon="download" onClick={() => act.download(selected)}>
           {nf || sel.size > 1 ? "Download .zip" : "Download"}
         </Btn>
@@ -1276,6 +1282,15 @@ export function AssetsView({
               if (asset === dialog.entry.path) setAsset(next);
               setSel(new Map());
               return null;
+            }}
+          />
+          <BatchRenameModal
+            entries={dialog?.kind === "batchrename" ? dialog.entries : null}
+            onOpenChange={closeDialog}
+            onSubmit={async (jobs) => {
+              const ok = await act.renameMany(jobs);
+              if (ok) clearSel();
+              return ok;
             }}
           />
           <MoveModal

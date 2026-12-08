@@ -71,3 +71,17 @@ export function renditionLabel(paramsJson: string) {
   if (typeof p.quality === "number") parts.push(`q ${p.quality}`);
   return parts.length ? parts.join(" · ") : "Optimized original";
 }
+
+export type BatchRename =
+  | { mode: "number"; prefix: string; start: number; digits: number }
+  | { mode: "replace"; find: string; replace: string }
+  | { mode: "add"; text: string; before: boolean };
+
+export function batchName(name: string, index: number, r: BatchRename): string {
+  const dot = name.lastIndexOf(".");
+  const base = dot > 0 ? name.slice(0, dot) : name;
+  const ext = dot > 0 ? name.slice(dot) : "";
+  if (r.mode === "number") return `${r.prefix}${r.prefix ? "_" : ""}${String(r.start + index).padStart(r.digits, "0")}${ext}`;
+  if (r.mode === "replace") return r.find ? `${base.split(r.find).join(r.replace)}${ext}` : name;
+  return r.before ? `${r.text}${base}${ext}` : `${base}${r.text}${ext}`;
+}

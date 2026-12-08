@@ -207,6 +207,25 @@ export function useAssetActions() {
       { doing: "Moving", done: (d) => `Moved ${d} to ${destination || "All assets"}`, verb: "move", past: "moved" },
     );
 
+  const renameMany = (jobs: { entry: Entry; name: string }[]) => {
+    const names = new Map(jobs.map((j) => [j.entry.path, j.name]));
+    return bulk(
+      jobs.map((j) => j.entry),
+      async (e) => {
+        const name = names.get(e.path)!;
+        const res = await fetch(`${apiBaseUrl}/storage/${encodePath(e.path)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        const dir = parentOf(e.path);
+        if (res.ok) carryThumbs(e.path, dir ? `${dir}/${name}` : name);
+        return res;
+      },
+      { doing: "Renaming", done: (d) => `Renamed ${d}`, verb: "rename", past: "renamed" },
+    );
+  };
+
   const remove = (entries: Entry[]) =>
     bulk(entries, (e) => fetch(`${apiBaseUrl}/storage/${encodePath(e.path)}`, { method: "DELETE" }), {
       doing: "Deleting",
@@ -227,7 +246,7 @@ export function useAssetActions() {
     return [parent, name].filter(Boolean).join("/");
   };
 
-  return { urlOf, thumbOf, copy, copyUrls, downloadFile, download, rename, move, remove, createFolder, refresh };
+  return { urlOf, thumbOf, copy, copyUrls, downloadFile, download, rename, renameMany, move, remove, createFolder, refresh };
 }
 
 export type AssetActions = ReturnType<typeof useAssetActions>;

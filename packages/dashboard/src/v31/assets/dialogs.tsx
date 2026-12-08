@@ -6,8 +6,9 @@ import { useEffect, useRef, useState } from "react";
 import { Skeleton } from "skullet/react";
 
 import { Modal } from "../overlays";
-import { Btn, I } from "../primitives";
+import { Btn, I, Seg } from "../primitives";
 import { type Entry, describe, parentOf } from "./actions";
+import { type BatchRename, batchName } from "./format";
 import { PickList, PickRow } from "./pick-list";
 
 /** Drawn under the skeleton while a level's folders load. Never shown. */
@@ -265,6 +266,141 @@ export function ConfirmModal({
         <I n="alert" s="s" />
         <span>This can't be undone.</span>
       </div>
+    </Modal>
+  );
+}
+
+export function BatchRenameModal({
+  entries,
+  onOpenChange,
+  onSubmit,
+}: {
+  entries: Entry[] | null;
+  onOpenChange: (open: boolean) => void;
+  onSubmit: (jobs: { entry: Entry; name: string }[]) => Promise<boolean>;
+}) {
+  const [mode, setMode] = useState<BatchRename["mode"]>("number");
+  const [prefix, setPrefix] = useState("");
+  const [start, setStart] = useState(1);
+  const [find, setFind] = useState("");
+  const [replace, setReplace] = useState("");
+  const [text, setText] = useState("");
+  const [before, setBefore] = useState(true);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!entries) return;
+    setMode("number");
+    setPrefix("");
+    setStart(1);
+    setFind("");
+    setReplace("");
+    setText("");
+    setBefore(true);
+  }, [entries]);
+
+  const list = entries ?? [];
+  const digits = Math.max(2, String(start + list.length - 1).length);
+  const rule: BatchRename =
+    mode === "number"
+      ? { mode, prefix: prefix.trim(), start, digits }
+      : mode === "replace"
+        ? { mode, find, replace }
+        : { mode, text, before };
+  const jobs = list.map((entry, i) => ({ entry, name: batchName(entry.name, i, rule) })).filter((j) => j.name !== j.entry.name);
+  const bad = jobs.find((j) => /[/\\]/.test(j.name) || !j.name.trim());
+  const dupe = new Set(jobs.map((j) => j.name)).size !== jobs.length;
+  const error = bad ? "A name can't contain / or \\" : dupe ? "Two files would get the same name" : null;
+
+  const field = (label: string, value: string | number, set: (v: string) => void, type = "text") => (
+    <div style={{ flex: 1 }}>
+      <label className="lbl">{label}</label>
+      <div className="input as-field">
+        <input className="v31-bare" type={type} value={value} autoComplete="off" spellCheck={false} onChange={(e) => set(e.target.value)} />
+      </div>
+    </div>
+  );
+
+  return (
+    <Modal
+      open={!!entries}
+      onOpenChange={onOpenChange}
+      title={`Rename ${describe(list)}`}
+      desc="Extensions stay as they are."
+      width={460}
+      foot={
+        <>
+          <Btn onClick={() => onOpenChange(false)}>Cancel</Btn>
+          <Btn
+            v="pri"
+            loading={busy}
+            disabled={!jobs.length || !!error}
+            onClick={async () => {
+              setBusy(true);
+              const ok = await onSubmit(jobs);
+              setBusy(false);
+              if (ok) onOpenChange(false);
+            }}
+          >
+            Rename
+          </Btn>
+        </>
+      }
+    >
+      <Seg
+        label="How to rename"
+        value={mode}
+        onChange={setMode}
+        options={[
+          ["number", "Numbered"],
+          ["replace", "Find and replace"],
+          ["add", "Add text"],
+        ]}
+      />
+      <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+        {mode === "number" && (
+          <>
+            {field("Name", prefix, setPrefix)}
+            {field("Start at", start, (v) => setStart(Math.max(0, Number.parseInt(v, 10) || 0)), "number")}
+          </>
+        )}
+        {mode === "replace" && (
+          <>
+            {field("Find", find, setFind)}
+            {field("Replace with", replace, setReplace)}
+          </>
+        )}
+        {mode === "add" && field("Text", text, setText)}
+      </div>
+      {mode === "add" && (
+        <div style={{ marginTop: 12 }}>
+          <Seg
+            label="Where"
+            value={before ? "before" : "after"}
+            onChange={(v) => setBefore(v === "before")}
+            options={[
+              ["before", "Before the name"],
+              ["after", "After the name"],
+            ]}
+          />
+        </div>
+      )}
+      {error ? (
+        <div className="help" role="alert" style={{ color: "var(--red)" }}>
+          {error}
+        </div>
+      ) : (
+        jobs.length > 0 && (
+          <div className="help" style={{ maxHeight: 120, overflow: "auto" }}>
+            {jobs.slice(0, 5).map((j) => (
+              <div key={j.entry.path} className="trunc mono">
+                {j.entry.name} → {j.name}
+              </div>
+            ))}
+            {jobs.length > 5 && <div>and {jobs.length - 5} more</div>}
+          </div>
+        )
+      )}
     </Modal>
   );
 }
