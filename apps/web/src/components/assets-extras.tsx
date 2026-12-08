@@ -88,7 +88,7 @@ function ShareModal({ folder, onClose }: { folder: { path: string; name: string 
           width={280}
           trigger={
             <Btn icon="plus" disabled={!available.length}>
-              {available.length ? "Add someone" : "Everyone already has it"}
+              {available.length ? "Add someone" : "No one to add"}
             </Btn>
           }
         >

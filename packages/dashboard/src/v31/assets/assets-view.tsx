@@ -620,7 +620,7 @@ export function AssetsView({
         <MenuItem icon="copy" disabled={!url} onSelect={() => act.copyUrls([f.path])}>
           Copy URL
         </MenuItem>
-        {!transformsDisabled && (
+        {!transformsDisabled && f.type !== "file" && (
           <MenuItem icon={video ? "video" : "image"} href={`${video ? ROUTES.videos : ROUTES.images}?asset=${encodeURIComponent(f.path)}`}>
             {video ? "Open in Videos" : "Open in Images"}
           </MenuItem>
