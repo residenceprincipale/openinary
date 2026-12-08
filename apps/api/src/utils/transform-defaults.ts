@@ -102,18 +102,23 @@ export function writeConfig(config: AppConfig): void {
   writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2));
 }
 
-/** The subset the transform engine understands. */
 export function getTransformDefaults(): TransformDefaults {
-  const config = readConfig();
+  let saved: Partial<AppConfig>;
+  try {
+    if (!existsSync(CONFIG_PATH)) return {};
+    saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
+  } catch {
+    return {};
+  }
   return {
     image: {
-      quality: config.image.quality,
-      crop: config.image.crop as NonNullable<TransformDefaults["image"]>["crop"],
-      gravity: config.image.gravity as NonNullable<TransformDefaults["image"]>["gravity"],
+      quality: saved.image?.quality,
+      crop: saved.image?.crop as NonNullable<TransformDefaults["image"]>["crop"],
+      gravity: saved.image?.gravity as NonNullable<TransformDefaults["image"]>["gravity"],
     },
     video: {
-      quality: config.video.quality,
-      autoDownscale: config.video.autoDownscale,
+      quality: saved.video?.quality,
+      autoDownscale: saved.video?.autoDownscale,
     },
   };
 }
