@@ -1,5 +1,5 @@
-import { IntegratePage } from "@openinary/dashboard";
+import { redirect } from "next/navigation";
 
 export default function Page() {
-  return <IntegratePage />;
+  redirect("/");
 }

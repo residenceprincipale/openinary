@@ -233,6 +233,7 @@ export function UploadModal({
   folder,
   uploads,
   onView,
+  guides = true,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -241,6 +242,7 @@ export function UploadModal({
   uploads: Uploads;
   /** "View in Assets": show the folder the last batch went to. */
   onView: (folder: string) => void;
+  guides?: boolean;
 }) {
   const { Link } = useDashboard();
   const input = useRef<HTMLInputElement>(null);
@@ -377,13 +379,15 @@ export function UploadModal({
       {step === "empty" ? (
         <>
           {drop()}
-          <div className="hint">
-            <I n="bot" s="s" />
-            <span>Lots of files? Ask your agent.</span>
-            <Link className="btn sm ghost" href={ROUTES.integrate} onClick={() => onOpenChange(false)}>
-              Connect an agent
-            </Link>
-          </div>
+          {guides && (
+            <div className="hint">
+              <I n="bot" s="s" />
+              <span>Lots of files? Ask your agent.</span>
+              <Link className="btn sm ghost" href={ROUTES.integrate} onClick={() => onOpenChange(false)}>
+                Connect an agent
+              </Link>
+            </div>
+          )}
         </>
       ) : step === "uploading" ? (
         <>

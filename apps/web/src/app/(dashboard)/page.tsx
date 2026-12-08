@@ -4,7 +4,7 @@ import { Suspense } from "react";
 export default function HomePage() {
   return (
     <Suspense>
-      <AssetsView />
+      <AssetsView guides={false} />
     </Suspense>
   );
 }

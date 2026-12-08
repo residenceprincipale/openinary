@@ -155,11 +155,13 @@ const inOverlay = (t: EventTarget | null) =>
 export function AssetsView({
   busy = false,
   beforeGrid,
+  guides = true,
 }: {
   /** Cloud's bucket switch: the outgoing bucket's files stay put but can't be used. */
   busy?: boolean;
   /** Headless helpers for the open folder (Cloud's thumbnail generator). */
   beforeGrid?: (folderPath: string | null) => React.ReactNode;
+  guides?: boolean;
 }) {
   const { Link, useSearchParam } = useDashboard();
   const { readOnly } = useOpeninary();
@@ -879,15 +881,23 @@ export function AssetsView({
       <State
         icon="assets"
         title="No files yet"
-        sub={readOnly ? "Files show up here once someone uploads them." : "Drop images and videos here, upload them, or let your agent do it."}
+        sub={
+          readOnly
+            ? "Files show up here once someone uploads them."
+            : guides
+              ? "Drop images and videos here, upload them, or let your agent do it."
+              : "Drop files here or upload them."
+        }
       >
         {!readOnly && (
           <>
             {uploadBtnAs()}
-            <Link className="btn" href={ROUTES.home}>
-              <I n="plug2" />
-              Get started
-            </Link>
+            {guides && (
+              <Link className="btn" href={ROUTES.home}>
+                <I n="plug2" />
+                Get started
+              </Link>
+            )}
           </>
         )}
       </State>
@@ -1222,6 +1232,7 @@ export function AssetsView({
             if (!o && uploadParam) setUpload(null);
           }}
           folder={dir}
+          guides={guides}
           uploads={uploads}
           onView={(f) => setFolder(f || null)}
         />

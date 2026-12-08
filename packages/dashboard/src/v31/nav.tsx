@@ -67,7 +67,15 @@ export function AppNavLinks({ uploaderHref }: { uploaderHref: string }) {
 }
 
 /** ⌘K: every page of the sidebar and of settings, plus Upload and the docs. */
-export function Palette({ uploaderHref, settings }: { uploaderHref: string; settings: SettingsNavItem[] }) {
+export function Palette({
+  uploaderHref,
+  settings,
+  pages,
+}: {
+  uploaderHref: string;
+  settings: SettingsNavItem[];
+  pages?: { label: string; group: string; href: string }[];
+}) {
   const { useRouter, docsUrl } = useDashboard();
   const router = useRouter();
   const { readOnly } = useOpeninary();
@@ -76,12 +84,16 @@ export function Palette({ uploaderHref, settings }: { uploaderHref: string; sett
     ...(readOnly
       ? []
       : [{ label: "Upload files", group: "Actions", icon: Upload, onSelect: go("/?upload=true") }]),
-    { label: "Home", group: "Pages", onSelect: go(ROUTES.home) },
-    { label: "Assets", group: "Pages", onSelect: go(ROUTES.assets) },
-    { label: "Integrate", group: "Build", onSelect: go(ROUTES.integrate) },
-    { label: "Images", group: "Build", onSelect: go(ROUTES.images) },
-    { label: "Videos", group: "Build", onSelect: go(ROUTES.videos) },
-    { label: "Uploader", group: "Build", onSelect: go(uploaderHref) },
+    ...(
+      pages ?? [
+        { label: "Home", group: "Pages", href: ROUTES.home },
+        { label: "Assets", group: "Pages", href: ROUTES.assets },
+        { label: "Integrate", group: "Build", href: ROUTES.integrate },
+        { label: "Images", group: "Build", href: ROUTES.images },
+        { label: "Videos", group: "Build", href: ROUTES.videos },
+        { label: "Uploader", group: "Build", href: uploaderHref },
+      ]
+    ).map((p) => ({ label: p.label, group: p.group, onSelect: go(p.href) })),
     ...settings.map((s) => ({ label: s.title, group: "Settings", onSelect: go(s.href) })),
     {
       label: "Documentation",

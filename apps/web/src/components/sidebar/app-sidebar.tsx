@@ -2,7 +2,6 @@
 
 import {
   AccountMenu,
-  AppNavLinks,
   Crumb,
   EnvTag,
   I,
@@ -38,7 +37,12 @@ import { useVersion, useVersionInfo } from "@/components/sidebar/version-display
 import { signOut, useRole, useSession } from "@/lib/auth-client";
 
 export const UPLOADER_HREF = "/get-started/uploader";
-const DOCS_URL = "https://openinary.dev/docs";
+
+export const CLIENT_PAGES = [
+  { label: "Assets", group: "Pages", href: "/", icon: "assets" },
+  { label: "Images", group: "Pages", href: "/get-started/images", icon: "image" },
+  { label: "Videos", group: "Pages", href: "/get-started/videos", icon: "video" },
+];
 
 // Drawn under the account row's skeleton while the session loads, never shown.
 const SAMPLE_USER = { name: "Sample person", email: "person@example.com", image: null };
@@ -133,25 +137,24 @@ export function AppSidebar() {
   const pathname = usePathname();
   const groups = useSettingsGroups();
   if (pathname.startsWith("/settings"))
-    return <SidebarSettings backHref="/get-started" groups={groups} account={<Account />} />;
+    return <SidebarSettings backHref="/" groups={groups} account={<Account />} />;
   return (
     <SidebarApp
       brand={<img src="/icon.svg" alt="" width={16} height={16} />}
       onSearch={openQuickActions}
       footer={
-        <>
-          <NavLink href={DOCS_URL} icon="docs" external>
-            Docs
-          </NavLink>
-          <NavLink href={groups[0].items[0].href} icon="settings">
-            Settings
-          </NavLink>
-        </>
+        <NavLink href={groups[0].items[0].href} icon="settings">
+          Settings
+        </NavLink>
       }
       notice={<UpdateNotice />}
       account={<Account />}
     >
-      <AppNavLinks uploaderHref={UPLOADER_HREF} />
+      {CLIENT_PAGES.map((p) => (
+        <NavLink key={p.href} href={p.href} icon={p.icon} exact={p.href === "/"}>
+          {p.label}
+        </NavLink>
+      ))}
     </SidebarApp>
   );
 }

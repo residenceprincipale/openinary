@@ -4,7 +4,7 @@ import { Palette, Shell } from "@openinary/dashboard";
 import { usePathname, useRouter } from "next/navigation";
 import { Suspense, useEffect } from "react";
 
-import { AppSidebar, AppTopBar, UPLOADER_HREF, useSettingsGroups } from "@/components/sidebar/app-sidebar";
+import { AppSidebar, AppTopBar, CLIENT_PAGES, UPLOADER_HREF, useSettingsGroups } from "@/components/sidebar/app-sidebar";
 import { useSession } from "@/lib/auth-client";
 
 /**
@@ -38,7 +38,7 @@ function Frame({ children }: { children: React.ReactNode }) {
       <Shell sidebar={<AppSidebar />} top={<AppTopBar />}>
         {children}
       </Shell>
-      <Palette uploaderHref={UPLOADER_HREF} settings={groups.flatMap((g) => g.items)} />
+      <Palette uploaderHref={UPLOADER_HREF} settings={groups.flatMap((g) => g.items)} pages={CLIENT_PAGES} />
     </>
   );
 }
