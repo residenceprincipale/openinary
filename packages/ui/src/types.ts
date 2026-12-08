@@ -1,4 +1,4 @@
-export type MediaType = "image" | "video" | "audio" | "other";
+export type MediaType = "image" | "video";
 
 export type MediaFile = {
   id: string;

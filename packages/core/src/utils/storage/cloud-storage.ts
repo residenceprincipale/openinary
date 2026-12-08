@@ -1,10 +1,16 @@
-import { StorageConfig, StorageClientOptions } from "./types";
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { StorageConfig, StorageClientOptions } from "../../types";
 import { StorageCache } from "./cache";
 import { sortedKey, type CacheKeyFn } from "../../url/cache-key";
-import { S3ClientWrapper } from "./s3-client";
+import { S3ClientWrapper, type S3Sender } from "./s3-client";
 import logger, { serializeError } from "../logger";
 import {
+  DERIVATIVE_PREFIX,
   FOLDER_SUMMARY_MAX_KEYS,
+  INTERNAL_PREFIX,
+  ORIGINAL_PATH_METADATA,
   isReservedMediaPath,
   normalizeMediaPrefix,
   shapeFolderSummary,
@@ -21,7 +27,7 @@ import {
 
 // Lives at the bucket root, outside the media prefix and cache/, so it never
 // shows up in media listings or cache stats
-const STATS_OBJECT_KEY = ".openinary/stats.json";
+const STATS_OBJECT_KEY = `${INTERNAL_PREFIX}stats.json`;
 
 function isAggregateStats(value: unknown): value is AggregateStats {
   return (
@@ -38,12 +44,31 @@ export class CloudStorage implements StatsBackend {
   /** Normalized media prefix, e.g. "public/" or "" for the bucket root. */
   readonly mediaPrefix: string;
   private keyFor: CacheKeyFn;
+  private readonly statsPath?: string;
+  private readonly statsScope: string;
 
-  constructor(config: StorageConfig, clientOptions?: StorageClientOptions) {
-    this.s3Client = new S3ClientWrapper(config, clientOptions);
+  /** `client` replaces the S3 client built from `config`, for tests. */
+  constructor(config: StorageConfig, clientOptions?: StorageClientOptions, client?: S3Sender) {
+    this.s3Client = new S3ClientWrapper(config, clientOptions, client);
     this.cache = new StorageCache();
     this.mediaPrefix = normalizeMediaPrefix(config.prefix);
     this.keyFor = config.keyFor ?? sortedKey;
+    this.statsPath = config.statsPath;
+    this.statsScope = createHash("sha256")
+      .update(JSON.stringify([config.endpoint || "", config.region, config.bucketName, this.mediaPrefix]))
+      .digest("hex");
+  }
+
+  /**
+   * Proves the credentials can do what Openinary needs: write, list and
+   * delete under the media prefix. Throws the provider's error otherwise.
+   * The probe object is removed again.
+   */
+  async checkAccess(): Promise<void> {
+    const key = `${this.mediaPrefix}.openinary-check`;
+    await this.s3Client.uploadObject(key, Buffer.from("ok"), "text/plain");
+    await this.s3Client.listObjects(this.mediaPrefix, 1);
+    await this.s3Client.deleteObject(key);
   }
 
   /** In-memory existence entry of a derivative, grouped by its original. */
@@ -79,24 +104,6 @@ export class CloudStorage implements StatsBackend {
     prefix?: string,
   ): Promise<{ key: string; size?: number; lastModified?: Date }[]> {
     return await this.s3Client.listObjects(prefix);
-  }
-
-  async listDelimited(prefix: string): Promise<{
-    prefixes: string[];
-    objects: { key: string; size?: number; lastModified?: Date }[];
-  }> {
-    return await this.s3Client.listDelimited(prefix);
-  }
-
-  async listDelimitedPage(
-    prefix: string,
-    maxKeys?: number,
-  ): Promise<{
-    prefixes: string[];
-    objects: { key: string; size?: number; lastModified?: Date }[];
-    isTruncated: boolean;
-  }> {
-    return await this.s3Client.listDelimitedPage(prefix, maxKeys);
   }
 
   /**
@@ -281,15 +288,7 @@ export class CloudStorage implements StatsBackend {
    * it in memory. Used to serve large originals (e.g. videos still being
    * optimized) directly to clients.
    */
-  async downloadOriginalStream(
-    originalPath: string,
-    range?: string,
-  ): Promise<{
-    stream: ReadableStream<Uint8Array>;
-    contentLength?: number;
-    contentRange?: string;
-    contentType?: string;
-  }> {
+  async downloadOriginalStream(originalPath: string, range?: string) {
     const storageKey = this.mediaKey(originalPath);
     return await this.s3Client.downloadObjectStream(storageKey, range);
   }
@@ -309,7 +308,6 @@ export class CloudStorage implements StatsBackend {
       timestamp: Date.now(),
     });
 
-    // Returns the public URL (delivery path, without the storage prefix)
     return this.s3Client.getPublicUrl(storageKey);
   }
 
@@ -324,7 +322,7 @@ export class CloudStorage implements StatsBackend {
     // Encoded because x-amz-meta-* header values must be ASCII-safe;
     // some S3-compatible providers reject non-ASCII bytes outright.
     const metadata = {
-      "x-original-path": encodeURIComponent(originalPath),
+      [ORIGINAL_PATH_METADATA]: encodeURIComponent(originalPath),
     };
 
     await this.s3Client.uploadObject(key, buffer, contentType, metadata);
@@ -450,7 +448,7 @@ export class CloudStorage implements StatsBackend {
    */
   async deleteAllCachedTransformations(originalPath: string): Promise<number> {
     try {
-      const cacheObjects = await this.s3Client.listObjects("cache/");
+      const cacheObjects = await this.s3Client.listObjects(DERIVATIVE_PREFIX);
 
       const keysToDelete: string[] = [];
       let sizeToDelete = 0;
@@ -471,7 +469,7 @@ export class CloudStorage implements StatsBackend {
           ),
         );
         batch.forEach((obj, j) => {
-          if (metadata[j]?.metadata?.["x-original-path"] === wanted) {
+          if (metadata[j]?.metadata?.[ORIGINAL_PATH_METADATA] === wanted) {
             keysToDelete.push(obj.key);
             sizeToDelete += obj.size ?? 0;
           }
@@ -515,23 +513,35 @@ export class CloudStorage implements StatsBackend {
    * exist yet or is unreadable (triggering a recomputation)
    */
   async loadPersistedStats(): Promise<BucketStats | null> {
-    if (!(await this.s3Client.objectExists(STATS_OBJECT_KEY))) {
+    if (!this.statsPath && !(await this.s3Client.objectExists(STATS_OBJECT_KEY))) {
       return null;
     }
 
     try {
-      const buffer = await this.s3Client.downloadObject(STATS_OBJECT_KEY);
+      const buffer = this.statsPath
+        ? readFileSync(this.statsPath)
+        : await this.s3Client.downloadObject(STATS_OBJECT_KEY);
       const parsed = JSON.parse(buffer.toString("utf-8"));
+      if (this.statsPath && parsed?.scope !== this.statsScope) {
+        return null;
+      }
       if (
         isAggregateStats(parsed?.storage) &&
         isAggregateStats(parsed?.cache) &&
         typeof parsed.updatedAt === "string"
       ) {
-        return parsed as BucketStats;
+        return {
+          storage: parsed.storage,
+          cache: parsed.cache,
+          updatedAt: parsed.updatedAt,
+        };
       }
       logger.warn("Persisted bucket stats have an unexpected shape, recomputing");
       return null;
     } catch (error) {
+      if (this.statsPath && (error as NodeJS.ErrnoException).code === "ENOENT") {
+        return null;
+      }
       logger.warn(
         { error: serializeError(error) },
         "Failed to load persisted bucket stats, recomputing",
@@ -541,9 +551,20 @@ export class CloudStorage implements StatsBackend {
   }
 
   /**
-   * Persists the aggregate stats object to the bucket
+   * Persists aggregate stats locally when configured, otherwise to the bucket.
    */
   async persistStats(stats: BucketStats): Promise<void> {
+    if (this.statsPath) {
+      // The tracker writes a tiny JSON file at most once per throttle window.
+      // Synchronous write + rename serializes local writes within the process
+      // and prevents readers from seeing a partially written snapshot.
+      mkdirSync(dirname(this.statsPath), { recursive: true });
+      const tempPath = `${this.statsPath}.${process.pid}.tmp`;
+      writeFileSync(tempPath, JSON.stringify({ ...stats, scope: this.statsScope }), { mode: 0o600 });
+      renameSync(tempPath, this.statsPath);
+      return;
+    }
+
     await this.s3Client.uploadObject(
       STATS_OBJECT_KEY,
       Buffer.from(JSON.stringify(stats)),
@@ -562,7 +583,7 @@ export class CloudStorage implements StatsBackend {
   }> {
     const [publicObjects, cacheObjects] = await Promise.all([
       this.listAllMedia(),
-      this.s3Client.listObjects("cache/"),
+      this.s3Client.listObjects(DERIVATIVE_PREFIX),
     ]);
 
     const storage: AggregateStats = { size: 0, fileCount: 0 };
@@ -606,7 +627,7 @@ export class CloudStorage implements StatsBackend {
    * Deletes all cached transformations from cloud storage and clears the in-memory cache
    */
   async clearAllCache(): Promise<number> {
-    const cacheObjects = await this.s3Client.listObjects("cache/");
+    const cacheObjects = await this.s3Client.listObjects(DERIVATIVE_PREFIX);
     // Before the delete, which can fail partway.
     this.cache.clear();
     const deletedCount =

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { dirname, join } from "path";
-import type { TransformDefaults } from "@openinary/core/light";
+import type { TransformDefaults } from "@openinary/core";
 
 /**
  * Where the config page persists its settings. Sits beside the auth database

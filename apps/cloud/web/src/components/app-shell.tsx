@@ -1,19 +1,21 @@
 "use client";
 
-import { ShellInset } from "@openinary/dashboard";
-import { Button } from "@openinary/dashboard/ui/button";
-import { SidebarProvider } from "@openinary/dashboard/ui/sidebar";
+import { Palette, Shell } from "@openinary/dashboard";
+import { APP_URL, SIGNED_IN_COOKIE } from "@openinary/site";
+import { Button } from "@openinary/ui";
 import posthog from "posthog-js";
 import { Suspense, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { CloudDashboardProvider } from "@/components/dashboard-providers";
 import { OnboardingGate } from "@/components/onboarding-gate";
-import { AppSidebar } from "@/components/sidebar/app-sidebar";
+import { AppSidebar, AppTopBar, UPLOADER_HREF, useSettingsGroups } from "@/components/sidebar/app-sidebar";
 import { BucketSwitchProvider } from "@/components/sidebar/bucket-switch-context";
 import SignInForm from "@/components/sign-in-form";
 import { SupportWidget } from "@/components/support";
 import { authClient } from "@/lib/auth-client";
+import { SIGNED_IN_HINT_COOKIE } from "@/lib/cookies";
+import { capturePlanIntent } from "@/lib/plan-intent";
 
 const ADMIN_URL = process.env.NEXT_PUBLIC_ADMIN_URL;
 
@@ -67,14 +69,17 @@ function ImpersonationBanner({
  * shell renders with its skeletons (when the last visit was signed in), and
  * every data endpoint independently re-checks auth on the API server.
  */
+function CloudPalette() {
+  const groups = useSettingsGroups();
+  return <Palette uploaderHref={UPLOADER_HREF} settings={groups.flatMap((g) => g.items)} />;
+}
+
 export function AppShell({
-  sidebarDefaultOpen,
   signedInHint,
   onboardedHint,
   lastMethodHint,
   children,
 }: {
-  sidebarDefaultOpen: boolean;
   signedInHint: boolean;
   onboardedHint: boolean;
   lastMethodHint: string | null;
@@ -98,6 +103,9 @@ export function AppShell({
   // landing on the admin's own id instead.
   const user = session?.user;
   const impersonating = Boolean(session?.session.impersonatedBy);
+  // Before the session is even known: the site's Pay as you go button lands
+  // here signed out, and the sign-up must not lose it.
+  useEffect(capturePlanIntent, []);
   useEffect(() => {
     if (user && !impersonating) {
       posthog.identify(user.id, { email: user.email, name: user.name });
@@ -109,7 +117,12 @@ export function AppShell({
   const signedIn = Boolean(session);
   useEffect(() => {
     if (isPending && !sessionKnown.current) return;
-    document.cookie = `signed_in=${signedIn ? 1 : 0}; path=/; max-age=31536000; samesite=lax`;
+    document.cookie = `${SIGNED_IN_HINT_COOKIE}=${signedIn ? 1 : 0}; path=/; max-age=31536000; samesite=lax`;
+    // Same hint for the marketing site (openinary.dev), which swaps "Sign in"
+    // for "Dashboard". Prod only: preprod would overwrite it.
+    if (location.origin === APP_URL) {
+      document.cookie = `${SIGNED_IN_COOKIE}=${signedIn ? 1 : 0}; domain=.openinary.dev; path=/; max-age=31536000; samesite=lax; secure`;
+    }
   }, [signedIn, isPending]);
 
   // No session (yet): the sign-in form, except on the very first check after
@@ -127,17 +140,17 @@ export function AppShell({
   return (
     <>
       <CloudDashboardProvider>
-        <SidebarProvider defaultOpen={sidebarDefaultOpen}>
-          <BucketSwitchProvider>
-            <Suspense>
-              <AppSidebar />
-              <ShellInset>{children}</ShellInset>
-            </Suspense>
-            {/* Answering it would write the admin's answers onto the
-                customer's profile and bucket. */}
-            {session && !impersonating ? <OnboardingGate onboardedHint={onboardedHint} /> : null}
-          </BucketSwitchProvider>
-        </SidebarProvider>
+        <BucketSwitchProvider>
+          <Suspense>
+            <Shell sidebar={<AppSidebar />} top={<AppTopBar />}>
+              {children}
+            </Shell>
+            <CloudPalette />
+          </Suspense>
+          {/* Answering it would write the admin's answers onto the
+              customer's profile and bucket. */}
+          {session && !impersonating ? <OnboardingGate onboardedHint={onboardedHint} /> : null}
+        </BucketSwitchProvider>
       </CloudDashboardProvider>
       {/* Swapped for the banner while impersonating: identifying the admin's
           browser as the customer would tie the two in the support inbox. */}

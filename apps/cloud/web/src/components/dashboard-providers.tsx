@@ -1,21 +1,25 @@
 "use client";
 
 import { type DashboardAdapter, DashboardProvider } from "@openinary/dashboard";
+import { DOCS_SITE_URL } from "@openinary/site";
+import {
+  agentSetupPrompt,
+  integrationPrompt,
+} from "@openinary/site/integration-prompt";
 import { OpeninaryProvider } from "@openinary/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import Link from "next/link";
 import { notFound, usePathname, useRouter } from "next/navigation";
 import { useQueryState } from "nuqs";
 
-import { aiPrompt } from "@/components/get-started/integration-snippets";
+import { useAccount } from "@/hooks/use-account";
 import { useActiveBucket } from "@/hooks/use-active-bucket";
 import { dashboardAnalytics } from "@/lib/analytics";
 import { authClient } from "@/lib/auth-client";
-import { orpc } from "@/utils/orpc";
-import { useAccount } from "@/hooks/use-account";
+import { isMeteredPlan } from "@/lib/usage";
+import { client, orpc } from "@/utils/orpc";
 
-export const FILE_UPLOADER_DOCS =
-  "https://docs.openinary.dev/cloud/file-uploader";
+export const FILE_UPLOADER_DOCS = `${DOCS_SITE_URL}/cloud/file-uploader`;
 
 const SERVER_URL = process.env.NEXT_PUBLIC_SERVER_URL!;
 const deliveryBaseOf = (bucketId: string) => `${SERVER_URL}/b/${bucketId}`;
@@ -38,11 +42,14 @@ export function CloudOpeninaryProvider({
 }) {
   const signedIn = !!authClient.useSession().data;
   const { bucket } = useActiveBucket({ enabled: signedIn });
+  // A viewer gets no upload, drop or delete anywhere: the server would refuse them.
+  const account = useAccount({ enabled: signedIn });
 
   return (
     <OpeninaryProvider
       apiBaseUrl={SERVER_URL}
       transformBaseUrl={bucket ? deliveryBaseOf(bucket.id) : null}
+      readOnly={account.loaded && !account.can("media.write")}
     >
       {children}
     </OpeninaryProvider>
@@ -56,12 +63,14 @@ function useCanManageApiKeys() {
 
 /** Nothing but a customer creating one makes an API key exist. */
 function useHasApiKey() {
-  // Members can't list keys (the server would answer 403); the step stays open.
+  // Members can't list keys (the server would answer 403); the step stays open
+  // for them (false, not undefined, or the checklist waits on it forever).
   const canListKeys = useAccount().can("apiKey.manage");
   const apiKeys = useQuery({
     ...orpc.apiKey.list.queryOptions(),
     enabled: canListKeys,
   });
+  if (!canListKeys) return false;
   return apiKeys.data && apiKeys.data.length > 0;
 }
 
@@ -95,10 +104,55 @@ function useOnboardingSignals() {
   };
 }
 
+/**
+ * The agents connected through the MCP server. Polled while there are none,
+ * so the Home switches to "connected" the moment the person clicks Allow.
+ */
+function useConnectedAgents() {
+  const queryClient = useQueryClient();
+  const agents = useQuery({
+    ...orpc.agent.list.queryOptions(),
+    refetchInterval: ({ state }) => (state.data?.length ? false : 4000),
+  });
+  return {
+    agents: agents.data,
+    disconnect: async (clientId: string) => {
+      await client.agent.disconnect({ clientId });
+      await queryClient.invalidateQueries({
+        queryKey: orpc.agent.list.key(),
+      });
+    },
+  };
+}
+
+/**
+ * The setup guide's last two steps. Members can read the team but can't invite
+ * or pay, so for them both are null and the guide leaves them out.
+ */
+function useAccountSignals() {
+  const account = useAccount();
+  const canInvite = account.can("member.manage");
+  const canPay = account.can("billing");
+  const team = useQuery({
+    ...orpc.team.members.queryOptions(),
+    enabled: canInvite,
+  });
+  const usage = useQuery({ ...orpc.usage.get.queryOptions(), enabled: canPay });
+  return {
+    hasTeammate: canInvite
+      ? team.data && team.data.members.length + team.data.invitations.length > 1
+      : null,
+    onPayAsYouGo: canPay
+      ? usage.data && isMeteredPlan(usage.data.planId)
+      : null,
+  };
+}
+
 function useAiPrompt() {
   const { bucket } = useActiveBucket();
   return bucket
-    ? aiPrompt({
+    ? integrationPrompt({
+        product: "cloud",
         apiBaseUrl: SERVER_URL,
         deliveryBase: deliveryBaseOf(bucket.id),
         bucketId: bucket.id,
@@ -106,7 +160,7 @@ function useAiPrompt() {
     : null;
 }
 
-const adapter: DashboardAdapter = {
+export const adapter: DashboardAdapter = {
   Link,
   useRouter,
   usePathname,
@@ -114,16 +168,21 @@ const adapter: DashboardAdapter = {
   notFound,
   useWorkspaceName: () => useActiveBucket().bucket?.name ?? null,
   storageNoun: "bucket",
-  docsUrl: "https://docs.openinary.dev/cloud/overview",
+  previewInBrowser: true,
+  docsUrl: `${DOCS_SITE_URL}/cloud/overview`,
   useHasApiKey,
   useCanManageApiKeys,
   useOnboardingSignals,
+  useAccountSignals,
   useAiPrompt,
-  aiPromptSample: aiPrompt({
+  aiPromptSample: integrationPrompt({
+    product: "cloud",
     apiBaseUrl: "https://api.openinary.dev",
     deliveryBase: "https://api.openinary.dev/b/bucket",
     bucketId: "bucket",
   }),
+  agentSetupPrompt,
+  useConnectedAgents,
   analytics: dashboardAnalytics,
 };
 

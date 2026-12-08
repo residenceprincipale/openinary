@@ -20,8 +20,14 @@ export interface DashboardAnalytics {
     op: string;
     asset: PlaygroundAssetKind;
   }) => void;
-  integrationPromptCopied: (variant: "ai") => void;
+  integrationPromptCopied: (variant: "ai" | "agent") => void;
   integrationDocsOpened: (variant: "nextjs" | "react") => void;
+}
+
+export interface ConnectedAgent {
+  clientId: string;
+  name: string;
+  connectedAt: string;
 }
 
 /**
@@ -51,20 +57,45 @@ export interface DashboardAdapter {
   docsUrl: string;
   /** Whether the account has an API key: undefined while it loads. */
   useHasApiKey: () => boolean | undefined;
-  /**
-   * Whether this user may open the API keys page. Cloud teams hide it from
-   * members; omitted, everyone can (self-hosted has one user).
-   */
-  useCanManageApiKeys?: () => boolean;
+  /** Whether this user may open the API keys page (Cloud team members and self-hosted viewers may not). */
+  useCanManageApiKeys: () => boolean;
   /** The checklist's other two signals: undefined while they load. */
   useOnboardingSignals: () => {
     hasUploaded: boolean | undefined;
     hasDelivered: boolean | undefined;
   };
+  /**
+   * The setup guide's account steps, Cloud only (omitted, the guide has none).
+   * Each is undefined while loading, and null when this person can't do it
+   * (a member can't invite or pay), which leaves the step out.
+   */
+  useAccountSignals?: () => {
+    hasTeammate: boolean | null | undefined;
+    onPayAsYouGo: boolean | null | undefined;
+  };
   /** The Integrate page's agent prompt with absolute URLs, null until they are known. */
   useAiPrompt: () => string | null;
   /** The same prompt over placeholder values, the shape its skeleton draws. */
   aiPromptSample: string;
+  /**
+   * The welcome screen's prompt: connect the MCP server, then let it set the
+   * project up. Cloud only (it hosts the MCP server); omitted, Home goes
+   * straight to the checklist as before.
+   */
+  agentSetupPrompt?: string;
+  /**
+   * The agents this person connected through the MCP server, on the active
+   * account (undefined while loading), and how to disconnect one. Cloud only.
+   */
+  useConnectedAgents?: () => {
+    agents: ConnectedAgent[] | undefined;
+    disconnect: (clientId: string) => Promise<void>;
+  };
+  /**
+   * The playgrounds draw their results (image, video poster) in the browser
+   * instead of requesting the transform. Cloud: a transform wakes the container.
+   */
+  previewInBrowser?: boolean;
   analytics?: DashboardAnalytics;
 }
 
@@ -84,11 +115,4 @@ export function useDashboard(): DashboardAdapter {
   const adapter = useContext(DashboardContext);
   if (!adapter) throw new Error("useDashboard must be used inside <DashboardProvider>");
   return adapter;
-}
-
-const always = () => true;
-
-/** useCanManageApiKeys with its default, safe to call as a hook. */
-export function useCanManageApiKeys(): boolean {
-  return (useDashboard().useCanManageApiKeys ?? always)();
 }

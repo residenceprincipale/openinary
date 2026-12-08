@@ -1,30 +1,34 @@
 // Request parsing shared by the media routes.
 
-import { normalizeLevelPath, stripUrlHostile } from "@openinary/core/url";
+import { normalizeLevelPath } from "@openinary/core/url";
 import { decodeSegment } from "../cdn/path.js";
 
 /**
- * A folder named by the client, as it is stored: URL-hostile characters
- * stripped, no leading or trailing slash, NFC. macOS hands the browser
- * NFD-decomposed accented names (e.g. dropped from Finder), while every reader
- * of the path (dashboard listing, CDN URLs typed or pasted in a browser) works
- * in NFC - storing the raw NFD form means the R2 key never matches what a
- * later request looks up.
+ * A query parameter as sent, still percent-encoded. Lists are split on this:
+ * c.req.query() has already turned a name's own "%2C" into a comma, which cut
+ * "a,b.mp4" in two (its thumbnail was then never generated).
  */
-export function normalizeFolder(raw: unknown): string {
-  return typeof raw === "string"
-    ? stripUrlHostile(raw.trim())
-        .replace(/^\/+|\/+$/g, "")
-        .normalize("NFC")
-    : "";
+export function rawQuery(url: string, name: string): string | undefined {
+  const search = new URL(url).search.slice(1);
+  for (const pair of search.split("&")) {
+    const eq = pair.indexOf("=");
+    if ((eq < 0 ? pair : pair.slice(0, eq)) === name) return eq < 0 ? "" : pair.slice(eq + 1);
+  }
+  return undefined;
 }
 
-/** "?paths=a,b,c": trimmed, empties dropped. A string is the 400 message. */
+/** "?paths=a,b,c" from rawQuery: split, then each decoded, trimmed, empties dropped. A string is the 400 message. */
 export function parseList(raw: string | undefined, max: number): string[] | string {
-  const items = (raw ?? "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter(Boolean);
+  const items: string[] = [];
+  for (const part of (raw ?? "").split(",")) {
+    let item: string;
+    try {
+      item = decodeURIComponent(part.replace(/\+/g, " ")).trim();
+    } catch {
+      return "Invalid path";
+    }
+    if (item) items.push(item);
+  }
   return items.length > max ? `Too many paths (max ${max})` : items;
 }
 
@@ -44,9 +48,8 @@ export function parseLevelList(
   return levels;
 }
 
-/** The file path of a /storage/{path}[/suffix] request, decoded. */
+/** The file path of a /storage/{path}[/suffix] request, decoded (media-ops cleans it). */
 export function storageFilePath(pathname: string, suffix?: RegExp): string {
-  let rest = pathname.replace(/^\/storage\/?/, "");
-  if (suffix) rest = rest.replace(suffix, "");
-  return decodeSegment(rest.replace(/^\/+/, "").replace(/\/+$/, ""));
+  const rest = pathname.replace(/^\/storage\/?/, "");
+  return decodeSegment(suffix ? rest.replace(suffix, "") : rest);
 }

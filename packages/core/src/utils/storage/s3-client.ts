@@ -11,14 +11,21 @@ import {
 import https from "https";
 import { createReadStream } from "fs";
 import { stat } from "fs/promises";
-import { StorageConfig, StorageClientOptions } from "./types";
+import { StorageConfig, StorageClientOptions } from "../../types";
+
+/** What the wrapper needs of the SDK client; tests pass a fake. */
+export type S3Sender = Pick<S3Client, "send">;
 
 export class S3ClientWrapper {
-  private s3Client: S3Client;
+  private s3Client: S3Sender;
   private config: StorageConfig;
 
-  constructor(config: StorageConfig, clientOptions: StorageClientOptions = {}) {
+  constructor(config: StorageConfig, clientOptions: StorageClientOptions = {}, client?: S3Sender) {
     this.config = config;
+    if (client) {
+      this.s3Client = client;
+      return;
+    }
 
     // Configure HTTP handler with socket settings (caller resolves these,
     // e.g. from environment variables in self-hosted mode)
@@ -41,6 +48,7 @@ export class S3ClientWrapper {
         httpsAgent: new https.Agent({
           keepAlive: true,
           maxSockets,
+          ...(clientOptions.lookup && { lookup: clientOptions.lookup }),
         }),
         ...(connectionTimeout > 0 && { connectionTimeout }),
         ...(requestTimeout > 0 && { requestTimeout }),
@@ -51,9 +59,6 @@ export class S3ClientWrapper {
     this.s3Client = new S3Client(clientConfig);
   }
 
-  /**
-   * Checks if an object exists in the bucket
-   */
   async objectExists(key: string): Promise<boolean> {
     try {
       await this.s3Client.send(
@@ -76,9 +81,6 @@ export class S3ClientWrapper {
     }
   }
 
-  /**
-   * Downloads an object from the bucket
-   */
   async downloadObject(key: string): Promise<Buffer> {
     const response = await this.s3Client.send(
       new GetObjectCommand({
@@ -91,7 +93,6 @@ export class S3ClientWrapper {
       throw new Error("File not found");
     }
 
-    // Converts the stream to buffer
     const chunks: Uint8Array[] = [];
     const reader = response.Body.transformToWebStream().getReader();
 
@@ -104,26 +105,31 @@ export class S3ClientWrapper {
     return Buffer.concat(chunks);
   }
 
-  /**
-   * Downloads an object as a stream, without buffering it in memory.
-   * Used to serve large files (e.g. original videos) directly to clients.
-   */
-  async downloadObjectStream(
-    key: string,
-    range?: string,
-  ): Promise<{
+  /** `range` is a single "bytes=a-b" header value, passed through to S3. */
+  async downloadObjectStream(key: string, range?: string): Promise<{
     stream: ReadableStream<Uint8Array>;
     contentLength?: number;
-    contentRange?: string;
     contentType?: string;
+    /** Set when S3 answered the range with part of the object (206). */
+    contentRange?: string;
+    /** The range starts past the end of the object (416). */
+    unsatisfiable?: true;
   }> {
-    const response = await this.s3Client.send(
-      new GetObjectCommand({
-        Bucket: this.config.bucketName,
-        Key: key,
-        Range: range,
-      }),
-    );
+    let response;
+    try {
+      response = await this.s3Client.send(
+        new GetObjectCommand({
+          Bucket: this.config.bucketName,
+          Key: key,
+          Range: range,
+        }),
+      );
+    } catch (error) {
+      if (range && (error as { name?: string }).name === "InvalidRange") {
+        return { stream: new ReadableStream(), unsatisfiable: true };
+      }
+      throw error;
+    }
 
     if (!response.Body) {
       throw new Error("File not found");
@@ -132,14 +138,11 @@ export class S3ClientWrapper {
     return {
       stream: response.Body.transformToWebStream() as ReadableStream<Uint8Array>,
       contentLength: response.ContentLength,
-      contentRange: response.ContentRange,
       contentType: response.ContentType,
+      contentRange: response.ContentRange,
     };
   }
 
-  /**
-   * Lists objects under an optional prefix
-   */
   async listObjects(
     prefix?: string,
     maxKeys?: number,
@@ -256,9 +259,6 @@ export class S3ClientWrapper {
     return { prefixes: [...prefixes], objects };
   }
 
-  /**
-   * Uploads an object to the bucket
-   */
   async uploadObject(
     key: string,
     buffer: Buffer,
@@ -316,27 +316,19 @@ export class S3ClientWrapper {
     );
   }
 
-  /**
-   * Generates public URL for the object
-   */
   getPublicUrl(key: string): string {
     if (this.config.publicUrl) {
       return `${this.config.publicUrl}/${key}`;
     }
 
-    // For custom endpoints, construct URL from endpoint
     if (this.config.endpoint) {
       const endpointUrl = this.config.endpoint.replace(/\/$/, "");
       return `${endpointUrl}/${this.config.bucketName}/${key}`;
     }
 
-    // Default AWS S3 URL format
     return `https://${this.config.bucketName}.s3.${this.config.region}.amazonaws.com/${key}`;
   }
 
-  /**
-   * Copies an object within the bucket to a new key
-   */
   async copyObject(sourceKey: string, destKey: string): Promise<void> {
     await this.s3Client.send(
       new CopyObjectCommand({
@@ -350,9 +342,6 @@ export class S3ClientWrapper {
     );
   }
 
-  /**
-   * Deletes an object from the bucket
-   */
   async deleteObject(key: string): Promise<void> {
     await this.s3Client.send(
       new DeleteObjectCommand({
@@ -404,7 +393,6 @@ export class S3ClientWrapper {
       return 0;
     }
 
-    // S3 DeleteObjects can delete up to 1000 objects at once
     const batches: string[][] = [];
     for (let i = 0; i < keys.length; i += 1000) {
       batches.push(keys.slice(i, i + 1000));
@@ -436,9 +424,6 @@ export class S3ClientWrapper {
     return totalDeleted;
   }
 
-  /**
-   * Gets the bucket name
-   */
   get bucketName(): string {
     return this.config.bucketName;
   }

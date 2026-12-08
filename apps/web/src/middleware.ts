@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-// Public routes that don't require authentication
 const publicPaths = [
   "/login",
   "/setup",
+  "/invite/",
   "/api/auth",
   "/api/check-setup",
   "/api/version",
@@ -43,7 +43,6 @@ function isValidSessionTokenFormat(token: string): boolean {
  * This prevents middleware loops while maintaining security
  */
 async function isAuthenticated(request: NextRequest): Promise<boolean> {
-  // Get the session cookie
   // Better Auth adds __Secure- prefix when using HTTPS (detected via trustHost)
   // Try both the secure and non-secure cookie names for compatibility
   let sessionCookie = request.cookies.get("__Secure-better-auth.session_token");
@@ -95,7 +94,6 @@ function addCorsHeaders(
   requestOrigin?: string | null,
   pathname?: string,
 ): NextResponse {
-  // Log CORS mismatches in production for debugging
   if (
     process.env.NODE_ENV === "production" &&
     requestOrigin &&
@@ -136,7 +134,6 @@ async function handleRequest(request: NextRequest) {
   const allowedOrigin = getAllowedOrigin();
   const requestOrigin = request.headers.get("origin");
 
-  // Handle CORS preflight requests for API routes
   if (request.method === "OPTIONS" && pathname.startsWith("/api/")) {
     const preflightResponse = NextResponse.json({}, { status: 200 });
     return addCorsHeaders(
@@ -147,17 +144,14 @@ async function handleRequest(request: NextRequest) {
     );
   }
 
-  // Allow access to public paths
   if (isPublicPath(pathname)) {
     const response = NextResponse.next();
-    // Add CORS headers to API routes
     if (pathname.startsWith("/api/")) {
       return addCorsHeaders(response, allowedOrigin, requestOrigin, pathname);
     }
     return response;
   }
 
-  // Allow access to static files
   if (
     pathname.startsWith("/_next") ||
     pathname.startsWith("/favicon.ico") ||
@@ -176,7 +170,6 @@ async function handleRequest(request: NextRequest) {
     return response;
   }
 
-  // If user is not authenticated, redirect to login
   // The login page will handle redirecting to setup if needed
   const authenticated = await isAuthenticated(request);
   if (!authenticated) {
@@ -185,7 +178,6 @@ async function handleRequest(request: NextRequest) {
   }
 
   const response = NextResponse.next();
-  // Add CORS headers to authenticated API routes
   if (pathname.startsWith("/api/")) {
     return addCorsHeaders(response, allowedOrigin, requestOrigin, pathname);
   }

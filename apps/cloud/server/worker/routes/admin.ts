@@ -1,6 +1,6 @@
-// The admin panel's REST routes: the ones that need the R2 binding, which the
-// oRPC routers can't name (see bindings.ts). Everything else the admin
-// panel does is in rpc/admin.ts. Gated by requireAdmin in app.ts.
+// The admin panel's REST routes: the ones that read R2 objects or tear an
+// account down. Everything else the admin panel does is in rpc/admin.ts.
+// Gated by requireAdmin in app.ts.
 
 import { eq, inArray } from "drizzle-orm";
 import {
@@ -12,23 +12,23 @@ import {
 import { db } from "../../shared/db/index.js";
 import { user } from "../../shared/db/schema/auth.js";
 import { bucket } from "../../shared/db/schema/bucket.js";
-import { accountRootFor, tenantRootFor } from "../../shared/tenant.js";
-import { deleteFile, deleteTenant } from "../assets.js";
+import { tenantRootFor } from "../../shared/tenant.js";
+import { deleteFile } from "../assets.js";
+import { thumbnailCacheKey } from "../cdn/dashboard-thumbs.js";
 import { decodeSegment, parseAssetRef } from "../cdn/path.js";
 import { isAdmin } from "../config.js";
-import { deletePerson, findPersonByEmail } from "../lib/attio.js";
 import { auth } from "../lib/auth.js";
-import { deleteCustomer } from "../lib/billing.js";
-import { getBucketOwner, listBuckets, ownsBucket } from "../lib/bucket.js";
-import { forgetContact } from "../lib/loops.js";
+import { getBucketOwner, ownsBucket, setStorageStats } from "../lib/bucket.js";
+import { sealedConnection } from "../lib/external-bucket.js";
+import { mediaForRoot } from "../lib/external-media.js";
 import { meterFor } from "../lib/meter.js";
-import { deleteDurationsUnder } from "../media-duration.js";
-import { forgetBuckets } from "../owner-cache.js";
+import { formatReport, parseDay } from "../lib/reconcile.js";
+import { notify } from "../lib/push.js";
+import { deleteAccountEverywhere } from "../lib/teardown.js";
+import { reconcileDay } from "../reconcile.js";
 import * as r2 from "../r2-storage.js";
 import { objectResponse, servedRange } from "../responses.js";
-import { deleteVideoJobsUnder } from "../video-jobs.js";
-import { parseList } from "./params.js";
-import { thumbnailCacheKey } from "../cdn/dashboard-thumbs.js";
+import { parseList, rawQuery } from "./params.js";
 import type { App, Ctx } from "./tenant.js";
 
 /**
@@ -57,6 +57,28 @@ export function adminRoutes(app: App): void {
   app.get("/admin/check", (c) => c.body(null, 204));
 
   /**
+   * GET /admin/reconcile?day=YYYY-MM-DD[&notify=1] - the daily Axiom <->
+   * Autumn check (lib/reconcile.ts) for any UTC day, yesterday by default,
+   * as JSON. The cron runs the same thing at 07:00; this is for trying it by
+   * hand and for re-checking a day after a fix. notify=1 also sends the
+   * Telegram message the cron would, mismatches or not.
+   */
+  app.get("/admin/reconcile", async (c) => {
+    const dayParam = c.req.query("day");
+    const at = dayParam ? parseDay(dayParam) : Date.now() - 86_400_000;
+    if (at === null) return c.json({ error: "Bad request", message: "day must be YYYY-MM-DD" }, 400);
+    try {
+      const report = await reconcileDay(at);
+      if (c.req.query("notify") === "1") {
+        await notify("Openinary Cloud: reconciliation (manual)", formatReport(report));
+      }
+      return c.json(report);
+    } catch (error) {
+      return c.json({ error: "Reconciliation failed", message: String(error) }, 502);
+    }
+  });
+
+  /**
    * GET /admin/storage?users=a,b,c - each account's footprint across all of its
    * buckets, for the user list. The per-bucket snapshot in Postgres is only
    * refreshed when the customer presses "Recalculate", which almost nobody
@@ -70,7 +92,7 @@ export function adminRoutes(app: App): void {
    * a page ever brushes the Worker's 1000-subrequest budget.
    */
   app.get("/admin/storage", async (c) => {
-    const parsed = parseList(c.req.query("users"), Number.POSITIVE_INFINITY);
+    const parsed = parseList(rawQuery(c.req.url, "users"), Number.POSITIVE_INFINITY);
     const ids = typeof parsed === "string" ? [] : parsed.slice(0, 200);
     const footprint: Record<string, { bytes: number; files: number }> = {};
     for (const id of ids) footprint[id] = { bytes: 0, files: 0 };
@@ -96,16 +118,13 @@ export function adminRoutes(app: App): void {
             row.statsUpdatedAt &&
             now - row.statsUpdatedAt.getTime() < FOOTPRINT_MAX_AGE_MS;
           if (!fresh) {
-            const originals = await r2.listOriginals(
-              c.env.MEDIA_BUCKET,
-              tenantRootFor(row.userId, row.id),
+            const tenantRoot = tenantRootFor(row.userId, row.id);
+            const storage = await r2.footprint(
+              await r2.listOriginals(await mediaForRoot(c.env, tenantRoot), tenantRoot),
             );
-            storageBytes = originals.reduce((sum, o) => sum + o.size, 0);
-            storageFileCount = originals.length;
-            await db
-              .update(bucket)
-              .set({ storageBytes, storageFileCount, statsUpdatedAt: new Date() })
-              .where(eq(bucket.id, row.id));
+            await setStorageStats(row.id, { storage });
+            storageBytes = storage.size;
+            storageFileCount = storage.fileCount;
           }
           const total = footprint[row.userId];
           total.bytes += storageBytes;
@@ -134,7 +153,7 @@ export function adminRoutes(app: App): void {
       return c.json({ error: "Bad request", message: "Invalid path" }, 400);
     try {
       return c.json(
-        await r2.listLevel(c.env.MEDIA_BUCKET, tenantRoot, levelPath),
+        await r2.listLevel(await mediaForRoot(c.env, tenantRoot), tenantRoot, levelPath),
       );
     } catch (error) {
       console.error("Failed to list bucket for admin", error);
@@ -169,7 +188,7 @@ export function adminRoutes(app: App): void {
     const isImage = isTransformableImageExt(ext);
     const wantsThumb =
       c.req.query("thumb") === "1" && (isImage || isVideoExt(ext));
-    const media = c.env.MEDIA_BUCKET;
+    const media = await mediaForRoot(c.env, tenantRoot);
     const wantsRange = c.req.raw.headers.has("Range");
     try {
       const object =
@@ -222,6 +241,21 @@ export function adminRoutes(app: App): void {
     if (!userId)
       return c.json({ error: "Not found", message: "Unknown bucket" }, 404);
 
+    // A bucket in the customer's own storage: the file is theirs, not ours to
+    // delete. The answer is suspending the account, which stops every
+    // delivery at once (the admin page links there from this error).
+    if (await sealedConnection(c.env.BUCKET_OWNERS, parsed.bucketId)) {
+      return c.json(
+        {
+          error: "Conflict",
+          code: "EXTERNAL_BUCKET",
+          userId,
+          message:
+            "This file is in the customer's own bucket, not in Openinary storage, so it can't be removed from here. Suspend the account to stop serving it.",
+        },
+        409,
+      );
+    }
     const deleted = await deleteFile(
       c.env.MEDIA_BUCKET,
       tenantRootFor(userId, parsed.bucketId),
@@ -242,15 +276,9 @@ export function adminRoutes(app: App): void {
   });
 
   /**
-   * DELETE /admin/users/:userId - erases the account from every system it
-   * exists in: R2, Postgres, the KV owner cache, its UsageMeter instance,
-   * Autumn (and Stripe), Attio, and Loops.
-   *
-   * R2 before Postgres, because nothing but a `bucket` row maps a tenant root
-   * back to an account: dropping the rows first would orphan every object
-   * permanently, while a half-finished sweep just leaves an account that can
-   * be deleted again. removeUser is last for the same reason, and takes
-   * `session`, `account` and `apikey` with it through their foreign keys.
+   * DELETE /admin/users/:userId - erases the account everywhere (see
+   * lib/teardown.ts), then the user row itself, last for the same reason R2
+   * goes before Postgres there.
    */
   app.delete("/admin/users/:userId", async (c) => {
     const userId = c.req.param("userId");
@@ -267,37 +295,7 @@ export function adminRoutes(app: App): void {
     if (account.length === 0)
       return c.json({ error: "Not found", message: "User not found" }, 404);
 
-    const buckets = await listBuckets(userId);
-    for (const { id } of buckets) {
-      await deleteTenant(c.env.MEDIA_BUCKET, tenantRootFor(userId, id));
-    }
-    // Rows of buckets that no longer exist, if any were left behind.
-    await deleteDurationsUnder(accountRootFor(userId));
-    await deleteVideoJobsUnder(accountRootFor(userId));
-
-    // The meter first, so its next flush can't write the buckets back into
-    // the owner cache right after they were dropped.
-    await meterFor(c.env.USAGE_METER, userId).wipe();
-    await forgetBuckets(
-      c.env.BUCKET_OWNERS,
-      buckets.map(({ id }) => id),
-    );
-    await db.delete(bucket).where(eq(bucket.userId, userId));
-
-    // Third parties last among the fallible steps: each logs and continues, so
-    // a CRM outage can't leave the account half-deleted in our own systems.
-    await deleteCustomer(userId).catch((error) =>
-      console.error("%s", `Failed to delete Autumn customer ${userId}`, error),
-    );
-    const person = await findPersonByEmail(account[0].email).catch(() => null);
-    if (person)
-      await deletePerson(person.recordId).catch((error) =>
-        console.error("%s", `Failed to delete Attio record for ${userId}`, error),
-      );
-    // Deleting the contact is also what pulls them out of any lifecycle
-    // sequence they are part-way through - see forgetContact.
-    await forgetContact(userId);
-
+    await deleteAccountEverywhere(c.env, userId, account[0].email);
     await auth.api.removeUser({
       headers: c.req.raw.headers,
       body: { userId },

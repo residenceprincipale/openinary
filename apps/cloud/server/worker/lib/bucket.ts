@@ -3,15 +3,38 @@ import { ORPCError } from "@orpc/server";
 import { and, asc, eq } from "drizzle-orm";
 import { db } from "../../shared/db/index.js";
 import { bucket } from "../../shared/db/schema/bucket.js";
+import type { BucketConnection } from "@openinary/core/external-bucket";
+import { sealConnection } from "./external-bucket.js";
+import type { SealedConnection } from "../../shared/external-connection.js";
 
 export type Bucket = {
   id: string;
   name: string;
   active: boolean;
+  /** The workspace's default bucket: exactly one per account. */
+  isDefault: boolean;
   createdAt: string;
   /** Cached footprint, refreshed only by POST /storage/stats/recalculate - see shared/db/schema/bucket.ts. */
   storageBytes: number;
   storageFileCount: number;
+  /** Cached transformations, measured with the footprint. */
+  cacheBytes: number;
+  cacheFileCount: number;
+  /** When the footprint above was last measured, null if never. */
+  statsUpdatedAt: string | null;
+  /** The account's environment this bucket is filed under (lib/environment.ts). */
+  environmentId: string | null;
+  /** Where originals live. Connection details for "external", never the secret key. */
+  storage: "managed" | "external";
+  connection: {
+    provider: string | null;
+    endpoint: string | null;
+    region: string | null;
+    bucketName: string | null;
+    prefix: string | null;
+    /** The access key's last four characters. */
+    accessKeyHint: string;
+  } | null;
 };
 
 /** The columns listBuckets exposes; kept in one place so insert and select can't drift. */
@@ -19,20 +42,69 @@ const bucketColumns = {
   id: bucket.id,
   name: bucket.name,
   active: bucket.active,
+  isDefault: bucket.isDefault,
   createdAt: bucket.createdAt,
   storageBytes: bucket.storageBytes,
   storageFileCount: bucket.storageFileCount,
+  cacheBytes: bucket.cacheBytes,
+  cacheFileCount: bucket.cacheFileCount,
+  statsUpdatedAt: bucket.statsUpdatedAt,
+  environmentId: bucket.environmentId,
+  storage: bucket.storage,
+  provider: bucket.provider,
+  endpoint: bucket.endpoint,
+  region: bucket.region,
+  bucketName: bucket.bucketName,
+  prefix: bucket.prefix,
+  accessKeyId: bucket.accessKeyId,
 };
 
-function shape(row: {
+function shape({
+  provider,
+  endpoint,
+  region,
+  bucketName,
+  prefix,
+  accessKeyId,
+  storage,
+  ...row
+}: {
   id: string;
   name: string;
   active: boolean;
+  isDefault: boolean;
   createdAt: Date;
   storageBytes: number;
   storageFileCount: number;
+  cacheBytes: number;
+  cacheFileCount: number;
+  statsUpdatedAt: Date | null;
+  environmentId: string | null;
+  storage: string;
+  provider: string | null;
+  endpoint: string | null;
+  region: string | null;
+  bucketName: string | null;
+  prefix: string | null;
+  accessKeyId: string | null;
 }): Bucket {
-  return { ...row, createdAt: row.createdAt.toISOString() };
+  const external = storage === "external";
+  return {
+    ...row,
+    createdAt: row.createdAt.toISOString(),
+    statsUpdatedAt: row.statsUpdatedAt?.toISOString() ?? null,
+    storage: external ? "external" : "managed",
+    connection: external
+      ? {
+          provider,
+          endpoint,
+          region,
+          bucketName,
+          prefix,
+          accessKeyHint: `…${(accessKeyId ?? "").slice(-4)}`,
+        }
+      : null,
+  };
 }
 
 export async function ownsBucket(
@@ -70,13 +142,49 @@ async function insertBucket(
   userId: string,
   name: string,
   active: boolean,
-): Promise<Bucket> {
+  external?: BucketConnection,
+): Promise<Bucket & { sealed?: SealedConnection }> {
   const id = randomUUID();
+  const sealed = external && (await sealConnection(id, external));
   const [row] = await db
     .insert(bucket)
-    .values({ id, userId, name, active })
+    .values({ id, userId, name, active, ...sealed?.columns })
     .returning(bucketColumns);
-  return shape(row);
+  return { ...shape(row), sealed: sealed?.sealed };
+}
+
+/**
+ * A bucket whose originals live in the customer's storage (probe first).
+ * Returns the sealed connection for the caller to publish.
+ */
+export async function createExternalBucket(
+  userId: string,
+  input: BucketConnection,
+): Promise<{ bucket: Bucket; sealed: SealedConnection }> {
+  const { sealed, ...bucket } = await insertBucket(userId, input.name, false, input);
+  if (!sealed) throw new Error("External bucket created without a connection");
+  return { bucket, sealed };
+}
+
+/** Replaces an external bucket's connection (probed first). */
+export async function updateExternalBucket(
+  userId: string,
+  bucketId: string,
+  input: BucketConnection,
+): Promise<SealedConnection> {
+  const [row] = await db
+    .select({ storage: bucket.storage })
+    .from(bucket)
+    .where(and(eq(bucket.id, bucketId), eq(bucket.userId, userId)));
+  if (row?.storage !== "external") {
+    throw new ORPCError("NOT_FOUND", { message: "External bucket not found" });
+  }
+  const { columns, sealed } = await sealConnection(bucketId, input);
+  await db
+    .update(bucket)
+    .set({ name: input.name, ...columns })
+    .where(and(eq(bucket.id, bucketId), eq(bucket.userId, userId)));
+  return sealed;
 }
 
 /** Every bucket for a user, oldest first. Lazily creates a default "Main" bucket the first time a user is seen. */
@@ -88,9 +196,44 @@ export async function listBuckets(userId: string): Promise<Bucket[]> {
     .orderBy(asc(bucket.createdAt));
 
   if (rows.length === 0) {
-    return [await insertBucket(userId, "Main", true)];
+    // The first requests of a new account arrive together (the dashboard
+    // loads several queries at once), and each used to insert its own "Main".
+    // One id per account makes them all target the same row: the primary key
+    // keeps the first, the others do nothing, and everyone reads that one.
+    await db
+      .insert(bucket)
+      .values({ id: await defaultBucketId(userId), userId, name: "Main", active: true })
+      .onConflictDoNothing();
+    return listBuckets(userId);
   }
-  return rows.map(shape);
+  // None marked yet (accounts from before defaults): the oldest one is.
+  const marked = rows.some((r) => r.isDefault);
+  return rows.map((r, i) => shape({ ...r, isDefault: marked ? r.isDefault : i === 0 }));
+}
+
+/** The workspace's default bucket. */
+export async function getDefaultBucketId(userId: string): Promise<string> {
+  const buckets = await listBuckets(userId);
+  return (buckets.find((b) => b.isDefault) ?? buckets[0]).id;
+}
+
+export async function setDefaultBucket(userId: string, bucketId: string): Promise<void> {
+  await assertOwnsBucket(userId, bucketId);
+  await db.update(bucket).set({ isDefault: false }).where(eq(bucket.userId, userId));
+  await db.update(bucket).set({ isDefault: true }).where(eq(bucket.id, bucketId));
+}
+
+/**
+ * The id of an account's first bucket: derived from its id, so concurrent
+ * first visits agree on it, and hashed, since bucket ids appear in public
+ * URLs (/b/{bucketId}) and must not reveal the account.
+ */
+export async function defaultBucketId(userId: string): Promise<string> {
+  const digest = new Uint8Array(
+    await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`default-bucket:${userId}`)),
+  );
+  const hex = [...digest.slice(0, 16)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
 }
 
 export async function createBucket(
@@ -127,6 +270,11 @@ export async function deleteBucket(
   if (!remaining.some((b) => b.active)) {
     await selectBucket(userId, remaining[0].id);
   }
+}
+
+/** Every bucket row of an account (account deletion; the sweep comes first). */
+export async function deleteAccountBuckets(userId: string): Promise<void> {
+  await db.delete(bucket).where(eq(bucket.userId, userId));
 }
 
 /** The bucket the account is currently viewing - falls back to the oldest bucket if none is marked active. */
@@ -186,12 +334,16 @@ export async function getStorageStats(
   };
 }
 
-/** Persists a freshly recomputed footprint, returning the new updatedAt. */
+/**
+ * Persists a freshly recomputed footprint, returning the new updatedAt.
+ * Without `cache` (the admin panel's refresh, which has no cheap way to scan
+ * it) the cache columns keep their last value.
+ */
 export async function setStorageStats(
   bucketId: string,
   stats: {
     storage: { size: number; fileCount: number };
-    cache: { size: number; fileCount: number };
+    cache?: { size: number; fileCount: number };
   },
 ): Promise<string> {
   const updatedAt = new Date();
@@ -200,8 +352,10 @@ export async function setStorageStats(
     .set({
       storageBytes: stats.storage.size,
       storageFileCount: stats.storage.fileCount,
-      cacheBytes: stats.cache.size,
-      cacheFileCount: stats.cache.fileCount,
+      ...(stats.cache && {
+        cacheBytes: stats.cache.size,
+        cacheFileCount: stats.cache.fileCount,
+      }),
       statsUpdatedAt: updatedAt,
     })
     .where(eq(bucket.id, bucketId));

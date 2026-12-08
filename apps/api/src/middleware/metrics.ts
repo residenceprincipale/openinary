@@ -1,5 +1,5 @@
 import type { Context, Next } from "hono";
-import { logger, serializeError, transformOutcome } from "@openinary/core/light";
+import { logger, serializeError, transformOutcome } from "@openinary/core";
 
 import { isDashboardTraffic } from "../utils/activity-log";
 import { type DeliveryRoute, recordDelivery } from "../utils/otel";

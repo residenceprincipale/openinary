@@ -1,0 +1,41 @@
+---
+// The one-line prompt that has an AI agent set Openinary up, drawn as a code
+// block (same tray, well, "PROMPT" badge and copy button in the corner) but
+// wrapping instead of scrolling. Not a pre.astro-code, so Nimbus doesn't add
+// a second copy button: this one also sends the copy event.
+import Icon from "@cloudflare/nimbus-docs/components/Icon.astro";
+import { setupPrompt } from "@openinary/site/integration-prompt";
+
+interface Props {
+  prompt?: string;
+  /** Sent with the copy event, e.g. "docs_home". */
+  surface?: string;
+}
+
+const { prompt = setupPrompt, surface = "docs" } = Astro.props;
+---
+
+<figure
+  data-nb-agent-prompt
+  data-surface={surface}
+  data-pagefind-ignore
+  data-nb-lang="prompt"
+  class="nb-code-figure not-prose relative my-6"
+>
+  <p class="nb-agent-prompt-text">{prompt}</p>
+  <button
+    type="button"
+    data-nb-agent-prompt-copy
+    data-copy={prompt}
+    aria-label="Copy prompt to clipboard"
+    class="nb-code-copy"
+  >
+    <Icon name="lucide:copy" class="nb-agent-prompt-idle" />
+    <Icon name="lucide:check" class="nb-agent-prompt-done" />
+  </button>
+  <span class="sr-only" role="status" data-nb-agent-prompt-status></span>
+</figure>
+
+<script>
+  import "./agent-prompt.client";
+</script>

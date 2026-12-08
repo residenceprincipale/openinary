@@ -94,3 +94,30 @@ test('the cache expires after its TTL', async (t) => {
   await getCachedFullListing(fetcher);
   assert.equal(calls, 2);
 });
+
+test('two storage clients never share a listing', async () => {
+  invalidateListingCache();
+  const a = {};
+  const b = {};
+  const fromA = await getCachedFullListing(async () => [{ key: 'public/a.png' }], a);
+  const fromB = await getCachedFullListing(async () => [{ key: 'public/b.png' }], b);
+  assert.equal(fromA[0].key, 'public/a.png');
+  assert.equal(fromB[0].key, 'public/b.png');
+});
+
+test('invalidating one bucket keeps the other buckets listings', async () => {
+  invalidateListingCache();
+  const a = {};
+  const b = {};
+  let calls = 0;
+  const fetcher = async (): Promise<Listed[]> => {
+    calls++;
+    return [];
+  };
+  await getCachedFullListing(fetcher, a);
+  await getCachedFullListing(fetcher, b);
+  invalidateListingCache(a);
+  await getCachedFullListing(fetcher, a);
+  await getCachedFullListing(fetcher, b);
+  assert.equal(calls, 3);
+});

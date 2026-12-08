@@ -1,5 +1,5 @@
-import { freeLines } from "@/components/site/plans";
-import { APP_URL, DOCS_URL } from "@/components/site/ui";
+import { freeLines, paidPlan } from "@/lib/pricing";
+import { APP_URL, DOCS_URL } from "@openinary/site";
 
 /**
  * FAQ content. `text` is the plain answer for FAQPage JSON-LD, so a rich
@@ -12,12 +12,13 @@ const free = freeLines.join(", ");
 export const homeFaqs: Faq[] = [
   {
     question: "Do I have to move my files anywhere?",
-    text: "No. Self-hosted Openinary reads and writes the S3-compatible bucket you already run, S3, R2, MinIO or any other, under a prefix you choose. Openinary Cloud stores your files for you instead.",
+    text: "No. Openinary reads the S3-compatible bucket you already run, S3, R2, MinIO or any other, under a prefix you choose: self-hosted, or on Cloud with pay as you go. On the Cloud free plan, Openinary stores your files for you.",
     answer: (
       <>
-        No. Self-hosted Openinary reads and writes the S3-compatible bucket you already run (S3, R2, MinIO and the
-        rest) under a prefix you choose, so it can serve a bucket something else already writes to. See{" "}
-        <a href={`${DOCS_URL}/configuration/storage`}>storage</a>. Openinary Cloud stores your files for you instead.
+        No. Openinary reads the S3-compatible bucket you already run (S3, R2, MinIO and the rest) under a prefix you
+        choose, so it can serve a bucket something else already writes to: self-hosted, see{" "}
+        <a href={`${DOCS_URL}/configuration/storage`}>storage</a>, or on Cloud with pay as you go, see{" "}
+        <a href={`${DOCS_URL}/cloud/buckets`}>buckets</a>. On the Cloud free plan, Openinary stores your files for you.
       </>
     ),
   },
@@ -35,10 +36,12 @@ export const homeFaqs: Faq[] = [
   },
   {
     question: "What does the Cloud free plan include?",
-    text: `${free}, no credit card required. The Cloud plan doubles those allowances and bills only what goes past them.`,
+    text: `${free}, no credit card required. ${paidPlan.name} is $${paidPlan.monthlyUsd} minimum usage, which includes $${paidPlan.creditUsd} of usage every month at each resource's published price; past that, you only pay for extra usage.`,
     answer: (
       <>
-        {free}, no credit card required. The Cloud plan doubles those allowances and bills only what goes past them.{" "}
+        {free}, no credit card required. {paidPlan.name} is ${paidPlan.monthlyUsd} minimum usage, which includes $
+        {paidPlan.creditUsd} of usage every month at each resource&apos;s published price; past that, you only pay
+        for extra usage.{" "}
         <a href={APP_URL}>Create your account</a> to start.
       </>
     ),

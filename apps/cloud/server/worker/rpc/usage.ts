@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { planSettingsUrl } from "../config.js";
+import { DASHBOARD_ORIGIN, dashboardUrl, planSettingsUrl } from "../config.js";
 import { captureEvent } from "../lib/analytics.js";
 import {
   getPaymentMethod,
@@ -17,8 +17,9 @@ import {
   withPendingCdn,
 } from "../lib/meter.js";
 import { MAX_EVENTS } from "../lib/delivery-log.js";
+import { readActivityPage } from "../activity.js";
+import { ACTIVITY_RETENTION_DAYS, activityFilters, decodeCursor, PAGE_SIZE } from "../lib/activity-query.js";
 import { recentVideoJobs } from "../video-jobs.js";
-import { customerDataOf } from "./customer.js";
 import { accountProcedure, protectedProcedure } from "./orpc.js";
 
 /** Option ids from the onboarding form, never free text. */
@@ -35,7 +36,7 @@ export const usageRouter = {
   get: protectedProcedure.handler(async ({ context }) => {
     const userId = context.account.accountId;
     const [summary, pendingCdn] = await Promise.all([
-      getUsage(userId, customerDataOf(context)),
+      getUsage(userId, context.account.customerData),
       pendingCdnRequests(context.env, userId),
     ]);
     return withPendingCdn(summary, pendingCdn);
@@ -68,13 +69,17 @@ export const usageRouter = {
    * app ever uploaded, as opposed to the customer dropping a file into our
    * dashboard? One Durable Object read and no Autumn call - the checklist's
    * other signal, cdn_requests, comes off the usage.get it already runs.
+   *
+   * "Uploaded" belongs to the account (POST /upload marks the account's
+   * meter); "onboarded" to the person, whose questionnaire it is, so it stays
+   * on their own meter.
    */
   onboarding: protectedProcedure.handler(async ({ context }) => {
     const { id: userId, createdAt } = context.session.user;
     const predatesOnboarding =
       new Date(createdAt).getTime() < ONBOARDING_SHIPPED_AT;
     const [uploaded, onboarded] = await Promise.all([
-      apiUploadSeen(context.env, userId),
+      apiUploadSeen(context.env, context.account.accountId),
       predatesOnboarding || readOnboarded(context.env, userId),
     ]);
     return { uploaded, onboarded };
@@ -93,7 +98,9 @@ export const usageRouter = {
         role: slug,
         useCases: z.array(slug).max(20),
         source: slug.nullable(),
-        bucketDescription: z.string().trim().max(280),
+        team: z.boolean().optional(),
+        // Older clients still send it; the questionnaire no longer asks.
+        bucketDescription: z.string().trim().max(280).optional(),
       }),
     )
     .handler(async ({ context, input }) => {
@@ -102,6 +109,7 @@ export const usageRouter = {
         role: input.role,
         use_cases: input.useCases,
         source: input.source ?? "skipped",
+        ...(input.team !== undefined && { team: input.team }),
       };
       await captureEvent("onboarding_completed", userId, {
         ...answers,
@@ -110,6 +118,20 @@ export const usageRouter = {
       });
       await meterFor(context.env.USAGE_METER, userId).markOnboarded();
       return { success: true };
+    }),
+
+  /**
+   * Settings > Activity > Logs: one page of the account's deliveries from the
+   * Axiom delivery log, filtered there, newest first. `cursor` is the
+   * previous page's nextCursor. The same filters drive the CSV export
+   * (GET /api/activity/deliveries.csv, routes/activity.ts).
+   */
+  deliveries: protectedProcedure
+    .input(activityFilters.extend({ cursor: z.string().max(200).nullable().default(null) }))
+    .handler(async ({ context, input }) => {
+      const { cursor, ...filters } = input;
+      const page = await readActivityPage(context.env, context.account.accountId, filters, decodeCursor(cursor));
+      return { ...page, pageSize: PAGE_SIZE, retentionDays: ACTIVITY_RETENTION_DAYS };
     }),
 
   /**
@@ -130,13 +152,20 @@ export const usageRouter = {
 };
 
 export const billingRouter = {
-  checkout: accountProcedure("billing").handler(async ({ context }) => {
-    const paymentUrl = await startUpgradeCheckout(
-      context.account.accountId,
-      planSettingsUrl,
-    );
-    return { paymentUrl };
-  }),
+  /**
+   * `returnTo: "get-started"` brings the onboarding's checkout back to the
+   * dashboard, where an unfinished questionnaire picks up again; a fixed
+   * choice rather than a URL, so this can't be made into an open redirect.
+   */
+  checkout: accountProcedure("billing")
+    .input(z.object({ returnTo: z.enum(["get-started"]).optional() }).optional())
+    .handler(async ({ context, input }) => {
+      const paymentUrl = await startUpgradeCheckout(
+        context.account.accountId,
+        input?.returnTo && DASHBOARD_ORIGIN ? dashboardUrl.getStarted : planSettingsUrl,
+      );
+      return { paymentUrl };
+    }),
 
   /** Card brand and last four, or null without one on file. */
   paymentMethod: accountProcedure("billing").handler(({ context }) =>

@@ -107,7 +107,6 @@ export class VideoCommandBuilder {
     }
 
     return new Promise((resolve, reject) => {
-      // Set timeout to kill ffmpeg if it takes too long
       const timeoutId = setTimeout(() => {
         this.command.kill("SIGKILL");
         reject(

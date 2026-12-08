@@ -4,7 +4,7 @@ import { saveFileToCache } from "../cache";
 import { stageSource, type StagedSource } from "../stage-source";
 import type { CloudStorage } from "../storage/index";
 import logger, { serializeError } from "../logger";
-import type { VideoJob, VideoJobStore } from "./queue-store";
+import type { VideoJobRecord, VideoJobStore } from "./queue-store";
 import type { detectVideoSettings } from "./config";
 import type { EnginePaths } from "../../config/paths";
 import type { TransformDefaults } from "../../types";
@@ -25,11 +25,11 @@ const PROGRESS_WRITE_INTERVAL_MS = 2000;
 const MAX_TIMING_SAMPLES = 50;
 
 export interface WorkerEvents {
-  "job:created": (job: VideoJob) => void;
-  "job:started": (job: VideoJob) => void;
-  "job:progress": (job: VideoJob, progress: number) => void;
-  "job:completed": (job: VideoJob) => void;
-  "job:error": (job: VideoJob, error: Error) => void;
+  "job:created": (job: VideoJobRecord) => void;
+  "job:started": (job: VideoJobRecord) => void;
+  "job:progress": (job: VideoJobRecord, progress: number) => void;
+  "job:completed": (job: VideoJobRecord) => void;
+  "job:error": (job: VideoJobRecord, error: Error) => void;
 }
 
 export class VideoWorker extends EventEmitter {
@@ -37,13 +37,26 @@ export class VideoWorker extends EventEmitter {
   private maxConcurrent: number;
   private pollInterval: number;
   private isAcquiring: boolean = false;
+  /**
+   * Jobs this worker is running right now. VIDEO_MAX_CONCURRENT caps this,
+   * not the store's count of "processing" rows: on a shared Postgres those
+   * include other nodes' jobs and orphans of a crashed run (reset only after
+   * hours), which must not use up this node's slots.
+   */
+  private inFlight = 0;
+  /** Ids of the jobs counted in inFlight, so shutdown can hand them back. */
+  private inFlightIds = new Set<string>();
+  /** Set by start() before its first await, cleared by stop(). */
+  private running = false;
   private timingSamples: VideoTimingSample[] = [];
 
+  /** `transcode` runs the encode itself (ffmpeg unless a test swaps it). */
   constructor(
     private storage: CloudStorage | null,
     private store: VideoJobStore,
     private paths: EnginePaths,
     private video: ReturnType<typeof detectVideoSettings>,
+    private transcode: typeof transformVideoToFile = transformVideoToFile,
     private defaults: () => TransformDefaults = () => ({}),
   ) {
     super();
@@ -51,11 +64,20 @@ export class VideoWorker extends EventEmitter {
     this.pollInterval = video.settings.pollIntervalMs;
   }
 
-  start(): void {
-    if (this.intervalId) {
+  /**
+   * Resets orphaned jobs, then starts polling. Resolves once polling has
+   * begun. Rejects (without polling) when the store's reset rejects, which
+   * the instance's store does only when the database can't be opened; a
+   * reset query that fails is logged by the store and counts as nothing
+   * reset. Either way the reset has finished before this worker claims a
+   * job, so it can never put one of this worker's own jobs back.
+   */
+  async start(): Promise<void> {
+    if (this.running) {
       logger.warn("Worker already started");
       return;
     }
+    this.running = true;
 
     logger.info(
       {
@@ -69,7 +91,13 @@ export class VideoWorker extends EventEmitter {
     );
 
     // Jobs left "processing" by a crash or restart, which nothing is running.
-    const resetCount = this.store.resetOrphanedProcessingJobs();
+    let resetCount: number;
+    try {
+      resetCount = await this.store.resetOrphanedProcessingJobs();
+    } catch (error) {
+      this.running = false;
+      throw error;
+    }
     if (resetCount > 0) {
       logger.info(
         { resetCount },
@@ -77,7 +105,9 @@ export class VideoWorker extends EventEmitter {
       );
     }
 
-    this.seedTimingSamples();
+    await this.seedTimingSamples();
+    // stop() was called while the reset or the seeding ran
+    if (!this.running) return;
 
     this.intervalId = setInterval(() => {
       this.fillAvailableSlots().catch((error) => {
@@ -101,9 +131,9 @@ export class VideoWorker extends EventEmitter {
    * output duration was never recorded, so they only inform the whole-job
    * figure; the per-codec speed is relearned from the first jobs this run.
    */
-  private seedTimingSamples(): void {
+  private async seedTimingSamples(): Promise<void> {
     try {
-      for (const job of this.store.getJobsByStatus("completed", MAX_TIMING_SAMPLES)) {
+      for (const job of await this.store.getJobsByStatus("completed", MAX_TIMING_SAMPLES)) {
         if (!job.started_at || !job.completed_at) continue;
         this.timingSamples.push({
           codec: videoCodecFamily(JSON.parse(job.params_json)),
@@ -133,11 +163,25 @@ export class VideoWorker extends EventEmitter {
   }
 
   stop(): void {
+    this.running = false;
     if (this.intervalId) {
       clearInterval(this.intervalId);
       this.intervalId = null;
       logger.info("Video worker stopped");
     }
+  }
+
+  /**
+   * Stops, then puts the jobs this worker is still running back to pending,
+   * for a process about to exit. On Postgres the boot reset only frees
+   * "processing" jobs hours old (they may be another node's), so without
+   * this a restart mid-encode would strand them that long.
+   */
+  async releaseInFlight(): Promise<number> {
+    this.stop();
+    const ids = [...this.inFlightIds];
+    await Promise.all(ids.map((id) => this.store.updateJobStatus(id, "pending", 0)));
+    return ids.length;
   }
 
   /**
@@ -153,17 +197,16 @@ export class VideoWorker extends EventEmitter {
       this.isAcquiring = true;
 
       while (true) {
-        const processingCount = this.store.countProcessingJobs();
-        if (processingCount >= this.maxConcurrent) {
+        if (this.inFlight >= this.maxConcurrent) {
           logger.debug(
-            { processingCount, maxConcurrent: this.maxConcurrent },
+            { inFlight: this.inFlight, maxConcurrent: this.maxConcurrent },
             "Max concurrent jobs reached, waiting...",
           );
           break;
         }
 
         // Atomically marks it as processing
-        const job = this.store.getNextPendingJob();
+        const job = await this.store.getNextPendingJob();
         if (!job) {
           break; // No more pending jobs
         }
@@ -173,30 +216,42 @@ export class VideoWorker extends EventEmitter {
             jobId: job.id,
             filePath: job.file_path,
             priority: job.priority,
-            processingCount: processingCount + 1,
+            inFlight: this.inFlight + 1,
             maxConcurrent: this.maxConcurrent,
           },
           "Dispatching video job",
         );
 
-        // Fire and forget; errors are handled inside processJob
-        this.processJob(job).catch((error) => {
-          logger.error(
-            { error: serializeError(error), jobId: job.id },
-            "Unhandled error in job processing",
-          );
-        });
+        // Fire and forget; errors are handled inside processJob. The slot is
+        // taken before the next loop turn and freed once the job is done
+        // with, whatever its outcome.
+        this.inFlight++;
+        this.inFlightIds.add(job.id);
+        this.processJob(job)
+          .catch((error) => {
+            logger.error(
+              { error: serializeError(error), jobId: job.id },
+              "Unhandled error in job processing",
+            );
+          })
+          .finally(() => {
+            this.inFlight--;
+            this.inFlightIds.delete(job.id);
+          });
       }
     } finally {
       this.isAcquiring = false;
     }
   }
 
-  private async processJob(job: VideoJob): Promise<void> {
+  private async processJob(job: VideoJobRecord): Promise<void> {
     this.emit("job:started", job);
 
     let source: StagedSource | undefined;
     let encoded: Awaited<ReturnType<typeof transformVideoToFile>> | undefined;
+    // The latest progress write (it never rejects), awaited before the final
+    // status so a slow progress write can't land after it and flip it back.
+    let progressWrite: Promise<void> = Promise.resolve();
     try {
       const params = JSON.parse(job.params_json);
       source = await stageSource(this.storage, this.paths, job.file_path);
@@ -206,13 +261,16 @@ export class VideoWorker extends EventEmitter {
       let outputSeconds: number | null = null;
       let lastPercent = 0;
       let lastWriteAt = 0;
-      encoded = await transformVideoToFile(source.path, params, {
+      encoded = await this.transcode(source.path, params, {
         storage: this.storage,
         paths: this.paths,
         settings: this.video.settings,
         defaults: this.defaults(),
       }, (progress) => {
         outputSeconds = progress.outputSeconds;
+        // Stopped for shutdown: the job was handed back to pending, so a late
+        // progress write must not mark it processing again.
+        if (!this.running) return;
         // 100 is the store's "done" and only completion may write it
         const percent = Math.min(99, Math.floor(progress.fraction * 100));
         const now = Date.now();
@@ -224,18 +282,22 @@ export class VideoWorker extends EventEmitter {
         }
         lastPercent = percent;
         lastWriteAt = now;
-        try {
-          this.store.updateJobStatus(job.id, "processing", percent);
-          this.emit("job:progress", { ...job, progress: percent }, percent);
-        } catch (error) {
-          // Progress is advisory: losing one update must not fail the encode
-          logger.warn(
-            { error: serializeError(error), jobId: job.id },
-            "Failed to record video job progress",
-          );
-        }
+        // Not awaited: ffmpeg reports progress synchronously, and progress
+        // is advisory, so losing one update must not fail (or slow) the encode
+        progressWrite = progressWrite
+          .then(() => this.store.updateJobStatus(job.id, "processing", percent))
+          .then(() => {
+            this.emit("job:progress", { ...job, progress: percent }, percent);
+          })
+          .catch((error) => {
+            logger.warn(
+              { error: serializeError(error), jobId: job.id },
+              "Failed to record video job progress",
+            );
+          });
       });
 
+      await progressWrite;
       await saveFileToCache(job.cache_path, encoded.filePath);
 
       if (this.storage) {
@@ -250,7 +312,7 @@ export class VideoWorker extends EventEmitter {
         );
       }
 
-      this.store.updateJobStatus(job.id, "completed", 100);
+      await this.store.updateJobStatus(job.id, "completed", 100);
 
       if (job.started_at) {
         this.recordTimingSample({
@@ -282,6 +344,7 @@ export class VideoWorker extends EventEmitter {
         },
         "Video job processing failed",
       );
+      await progressWrite;
 
       if (job.retry_count < job.max_retries) {
         logger.info(
@@ -293,11 +356,11 @@ export class VideoWorker extends EventEmitter {
           "Scheduling job for retry",
         );
 
-        // IMPORTANT: Mark as error first, then retry will reset it to pending
-        this.store.updateJobStatus(job.id, "error", job.progress, errorMessage);
-        this.store.retryFailedJob(job.id);
+        // retryFailedJob only takes a job already in "error".
+        await this.store.updateJobStatus(job.id, "error", job.progress, errorMessage);
+        await this.store.retryFailedJob(job.id);
       } else {
-        this.store.updateJobStatus(job.id, "error", job.progress, errorMessage);
+        await this.store.updateJobStatus(job.id, "error", job.progress, errorMessage);
         this.emit(
           "job:error",
           { ...job, status: "error", error: errorMessage },
@@ -310,12 +373,25 @@ export class VideoWorker extends EventEmitter {
     }
   }
 
-  getStats() {
+  /** How many jobs this worker runs at once. */
+  getMaxConcurrent(): number {
+    return this.maxConcurrent;
+  }
+
+  /** Jobs this worker is running right now (what VIDEO_MAX_CONCURRENT caps). */
+  getInFlightCount(): number {
+    return this.inFlight;
+  }
+
+  async getStats() {
     return {
       maxConcurrent: this.maxConcurrent,
       pollInterval: this.pollInterval,
       isRunning: !!this.intervalId,
-      processingCount: this.store.countProcessingJobs(),
+      /** Every job in "processing" in the store, other nodes' included. */
+      processingCount: await this.store.countProcessingJobs(),
+      /** This worker's own running jobs. */
+      inFlightCount: this.inFlight,
     };
   }
 }

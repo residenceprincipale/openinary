@@ -7,10 +7,10 @@ import {
   listCachedFiles,
   logger,
   serializeError,
-} from "@openinary/core/light";
+} from "@openinary/core";
 import { apiKeyAuth, type AuthVariables } from "../middleware/auth";
 import { getSharedStorage } from "../config/storage";
-import { enginePaths } from "../config/paths";
+import { enginePaths } from "../config/buckets";
 
 const cacheRoute = new Hono<AuthVariables>();
 cacheRoute.use("/*", apiKeyAuth);

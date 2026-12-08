@@ -2,22 +2,21 @@ import { Hono, type Context } from "hono";
 import { promises as fs } from "fs";
 import { dirname, extname, join } from "path";
 import {
+  type RouteDeps,
   cleanStorageKey,
   contentTypeForExt,
-  deleteCachedFiles,
   logger,
+  originalChanged,
   serializeError,
-} from "@openinary/core/light";
-import { getDb } from "shared";
+} from "@openinary/core";
 import { apiKeyAuth, type AuthVariables } from "../middleware/auth";
-import { getSharedStorage } from "../config/storage";
-import { enginePaths } from "../config/paths";
 import {
   getUserAccessiblePaths,
   grantPermission,
   hasPermission,
   listPermissions,
   revokePermission,
+  userIdByEmail,
 } from "../utils/permissions";
 
 /**
@@ -25,33 +24,33 @@ import {
  * users table): folder sharing and file replacement. Mounted before the
  * core storage route, which owns everything else under /storage.
  */
-export function createStorageExtras() {
+export function createStorageExtras({ storage, paths, queue }: RouteDeps) {
   const route = new Hono<AuthVariables>();
   route.use("/*", apiKeyAuth);
 
   const parentOf = (filePath: string) =>
     filePath.includes("/") ? filePath.slice(0, filePath.lastIndexOf("/")) : "";
 
-  const guard = (c: Context<AuthVariables>, folderPath: string) => {
+  const guard = async (c: Context<AuthVariables>, folderPath: string) => {
     const user = c.get("user");
     if (!user) {
       return c.json({ error: "Authentication required" }, 401);
     }
-    if (user.role !== "admin" && getUserAccessiblePaths(user.id).length > 0) {
-      if (!hasPermission(folderPath, user.id)) {
+    if (user.role !== "admin" && (await getUserAccessiblePaths(user.id)).length > 0) {
+      if (!(await hasPermission(folderPath, user.id))) {
         return c.json({ error: "Insufficient permissions" }, 403);
       }
     }
     return null;
   };
 
-  route.get("/permissions", (c) => {
+  route.get("/permissions", async (c) => {
     const folderPath = c.req.query("path") || "";
-    const denied = guard(c, folderPath);
+    const denied = await guard(c, folderPath);
     if (denied) return denied;
 
     try {
-      return c.json({ success: true, data: listPermissions(folderPath) });
+      return c.json({ success: true, data: await listPermissions(folderPath) });
     } catch (error) {
       logger.error(
         { error: serializeError(error), folderPath },
@@ -75,16 +74,13 @@ export function createStorageExtras() {
         return c.json({ error: "folderPath is required" }, 400);
       }
 
-      const denied = guard(c, folderPath);
+      const denied = await guard(c, folderPath);
       if (denied) return denied;
 
       let userId = body.userId;
       if (!userId && body.email) {
-        const found = getDb()
-          .prepare("SELECT id FROM user WHERE email = ?")
-          .get(body.email) as { id: string } | undefined;
-        if (!found) return c.json({ error: "User not found with that email" }, 404);
-        userId = found.id;
+        userId = await userIdByEmail(body.email);
+        if (!userId) return c.json({ error: "User not found with that email" }, 404);
       }
       if (!userId) return c.json({ error: "userId or email is required" }, 400);
 
@@ -93,7 +89,7 @@ export function createStorageExtras() {
           ? body.permission
           : "edit";
       const user = c.get("user")!;
-      grantPermission(folderPath, userId, user.id, permission);
+      await grantPermission(folderPath, userId, user.id, permission);
       logger.info(
         { folderPath, userId, grantedBy: user.id, permission },
         "Permission granted",
@@ -118,20 +114,17 @@ export function createStorageExtras() {
         return c.json({ error: "folderPath is required" }, 400);
       }
 
-      const denied = guard(c, folderPath);
+      const denied = await guard(c, folderPath);
       if (denied) return denied;
 
       let userId = body.userId;
       if (!userId && body.email) {
-        const found = getDb()
-          .prepare("SELECT id FROM user WHERE email = ?")
-          .get(body.email) as { id: string } | undefined;
-        if (!found) return c.json({ error: "User not found with that email" }, 404);
-        userId = found.id;
+        userId = await userIdByEmail(body.email);
+        if (!userId) return c.json({ error: "User not found with that email" }, 404);
       }
       if (!userId) return c.json({ error: "userId or email is required" }, 400);
 
-      revokePermission(folderPath, userId);
+      await revokePermission(folderPath, userId);
       logger.info(
         { folderPath, userId, revokedBy: c.get("user")?.id },
         "Permission revoked",
@@ -160,7 +153,7 @@ export function createStorageExtras() {
       return c.json({ success: false, error: "File path is required" }, 400);
     }
 
-    const denied = guard(c, parentOf(filePath));
+    const denied = await guard(c, parentOf(filePath));
     if (denied) return denied;
 
     try {
@@ -184,18 +177,14 @@ export function createStorageExtras() {
 
       const buffer = Buffer.from(await file.arrayBuffer());
       const contentType = contentTypeForExt(originalExt.slice(1));
-      const storage = getSharedStorage();
-
       if (storage) {
         await storage.uploadOriginal(filePath, buffer, contentType);
-        await storage.deleteAllCachedTransformations(filePath);
-        storage.invalidateAllCacheEntries(filePath);
       } else {
-        const localPath = join(enginePaths.public, filePath);
+        const localPath = join(paths.public, filePath);
         await fs.mkdir(dirname(localPath), { recursive: true });
         await fs.writeFile(localPath, buffer);
-        await deleteCachedFiles(enginePaths.cache, filePath);
       }
+      await originalChanged(storage, paths.cache, filePath, { jobs: queue.store, derivatives: true });
 
       logger.info({ filePath }, "File replaced");
       return c.json({ success: true });

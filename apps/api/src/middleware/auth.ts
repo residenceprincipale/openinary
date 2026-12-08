@@ -1,7 +1,7 @@
 import { Context, Next } from "hono";
-import { type Action, can, getUserAccess, isRole, mayAccess, type Role } from "shared";
+import { type Action, AUTH_ERROR, can, getUserAccess, isRole, mayAccess, type Role } from "shared";
 import { getAuth, getAuthPolicy } from "shared/auth";
-import { logger, serializeError } from "@openinary/core/light";
+import { logger, serializeError } from "@openinary/core";
 import { clientIp } from "../utils/client-ip";
 
 export type AuthVariables = {
@@ -21,9 +21,44 @@ export type AuthVariables = {
       id: string;
       name: string | null;
       userId: string;
+      /**
+       * The key's bucket: a connected bucket's id, or "default". Null for a
+       * key made before buckets could be chosen, which belongs to the default
+       * bucket (index.ts).
+       */
+      bucketId: string | null;
     } | null;
   };
 };
+
+/** What index.ts already verified, handed to the bucket's app (see preAuthOf). */
+export type PreAuth = {
+  user: AuthVariables["Variables"]["user"];
+  apiKey: AuthVariables["Variables"]["apiKey"];
+};
+
+/**
+ * A key is verified once per request: index.ts does it to know which bucket
+ * the key is limited to, then passes the result to the bucket's app in its
+ * env. Verifying again would also count the request twice against the key's
+ * rate limit.
+ */
+const preAuthOf = (c: Context) => (c.env as { preAuth?: PreAuth } | undefined)?.preAuth;
+
+/** The bucket a key's metadata limits it to; null when it is not limited. */
+export function bucketIdOfKey(metadata: unknown): string | null {
+  let value = metadata;
+  // Better Auth hands metadata back parsed, but older rows may hold a string.
+  for (let i = 0; i < 2 && typeof value === "string"; i++) {
+    try {
+      value = JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  const bucketId = (value as { bucketId?: unknown } | null)?.bucketId;
+  return typeof bucketId === "string" && bucketId ? bucketId : null;
+}
 
 function auditLog(c: Context, event: string, data: Record<string, unknown> = {}) {
   logger.info(
@@ -39,24 +74,24 @@ function auditLog(c: Context, event: string, data: Record<string, unknown> = {})
  * role). Returns the rejection to send, or null after putting the user on the
  * context.
  */
-function admitUser(
+async function admitUser(
   c: Context<AuthVariables>,
   userId: string,
   via: "api_key" | "session",
-): Response | null {
-  const access = getUserAccess(userId);
+): Promise<Response | null> {
+  const access = await getUserAccess(userId);
   if (!access) {
     // Belt and braces against a key or session outliving its user.
     auditLog(c, `auth.${via}.rejected`, { reason: "user_not_found_in_db", userId });
     return c.json(
-      { error: "Authentication required", code: "USER_NOT_FOUND", message: "This account no longer exists" },
+      { error: "Authentication required", code: AUTH_ERROR.USER_NOT_FOUND, message: "This account no longer exists" },
       401,
     );
   }
   if (access.banned) {
     auditLog(c, `auth.${via}.rejected`, { reason: "banned", userId });
     return c.json(
-      { error: "Forbidden", code: "BANNED_USER", message: "This account has been banned from this instance" },
+      { error: "Forbidden", code: AUTH_ERROR.BANNED_USER, message: "This account has been banned from this instance" },
       403,
     );
   }
@@ -65,7 +100,7 @@ function admitUser(
     return c.json(
       {
         error: "Forbidden",
-        code: "ACCESS_REVOKED",
+        code: AUTH_ERROR.ACCESS_REVOKED,
         message: "This account's email domain is no longer allowed on this instance",
       },
       403,
@@ -76,7 +111,7 @@ function admitUser(
   if (via === "api_key" && !can(access.role, "apiKeys:manage")) {
     auditLog(c, "auth.api_key.rejected", { reason: "role_without_api_keys", userId });
     return c.json(
-      { error: "Forbidden", code: "FORBIDDEN_ROLE", message: "This account's role can't use API keys" },
+      { error: "Forbidden", code: AUTH_ERROR.FORBIDDEN_ROLE, message: "This account's role can't use API keys" },
       403,
     );
   }
@@ -100,21 +135,33 @@ function admitUser(
 export async function authenticateRequest(
   c: Context<AuthVariables>,
 ): Promise<boolean | Response> {
+  const pre = preAuthOf(c);
+  if (pre) {
+    c.set("user", pre.user);
+    c.set("apiKey", pre.apiKey);
+    return true;
+  }
   const authHeader = c.req.header("Authorization");
   const cookieHeader = c.req.header("Cookie");
-  const token = authHeader?.startsWith("Bearer ")
+  // x-api-key too: the dashboard and Cloud both offer it.
+  const token = c.req.header("x-api-key") || (authHeader?.startsWith("Bearer ")
     ? authHeader.substring(7)
-    : authHeader;
+    : authHeader);
 
   if (token) {
     try {
-      const result = await getAuth().api.verifyApiKey({ body: { key: token } });
+      const result = await (await getAuth()).api.verifyApiKey({ body: { key: token } });
 
       if (result.valid && result.key) {
         const userId = result.key.referenceId;
-        const denied = admitUser(c, userId, "api_key");
+        const denied = await admitUser(c, userId, "api_key");
         if (denied) return denied;
-        c.set("apiKey", { id: result.key.id, name: result.key.name, userId });
+        c.set("apiKey", {
+          id: result.key.id,
+          name: result.key.name,
+          userId,
+          bucketId: bucketIdOfKey(result.key.metadata),
+        });
         auditLog(c, "auth.api_key.success", {
           userId,
           apiKeyId: result.key.id,
@@ -135,12 +182,12 @@ export async function authenticateRequest(
 
   try {
     if (cookieHeader) {
-      const sessionResult = await getAuth().api.getSession({
+      const sessionResult = await (await getAuth()).api.getSession({
         headers: new Headers({ cookie: cookieHeader }),
       });
 
       if (sessionResult?.session && sessionResult.user) {
-        const denied = admitUser(c, sessionResult.user.id, "session");
+        const denied = await admitUser(c, sessionResult.user.id, "session");
         if (denied) return denied;
         c.set("apiKey", null);
         auditLog(c, "auth.session.success", {
@@ -178,7 +225,7 @@ export async function apiKeyAuth(c: Context<AuthVariables>, next: Next) {
     {
       error: "Authentication required",
       message:
-        "Please provide a valid API key (Authorization: Bearer <key>) or valid session cookie",
+        "Please provide a valid API key (Authorization: Bearer <key> or x-api-key) or valid session cookie",
     },
     401,
   );
@@ -210,7 +257,7 @@ export const requirePermission =
       return c.json(
         {
           error: "Forbidden",
-          code: "FORBIDDEN_ROLE",
+          code: AUTH_ERROR.FORBIDDEN_ROLE,
           action: needed,
           message: `Your role (${user.role ?? "none"}) can't do this: it needs ${needed}.`,
         },

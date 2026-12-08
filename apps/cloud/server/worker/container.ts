@@ -38,7 +38,7 @@ function formatKey(format: string): string {
 export class MediaContainer extends Container<Env> {
   defaultPort = 3000;
   // 2m, not the old 10m: every stray request that reaches the container
-  // buys it this much standard-2 runtime, so keep the window short. Raise
+  // buys it this much runtime, so keep the window short. Raise
   // only if legitimate traffic shows cold-start pain between requests.
   sleepAfter = "2m";
   enableInternet = true;
@@ -64,6 +64,9 @@ export class MediaContainer extends Container<Env> {
       R2_SECRET_ACCESS_KEY: env.R2_SECRET_ACCESS_KEY,
       R2_BUCKET_NAME: env.R2_BUCKET_NAME,
       R2_ENDPOINT: env.R2_ENDPOINT,
+      // Derives the key that opens external buckets' secret keys
+      // (shared/bucket-secrets.ts), to read their originals.
+      BETTER_AUTH_SECRET: env.BETTER_AUTH_SECRET,
     };
   }
 

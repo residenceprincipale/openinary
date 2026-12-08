@@ -12,17 +12,24 @@ import { captureEvent } from "../lib/analytics.js";
 import { checkFeature, megabytes, quotaError } from "../lib/billing.js";
 import { meterFor } from "../lib/meter.js";
 import { cdnFilePath } from "../cdn/path.js";
+import { forgetReplaced } from "../assets.js";
 import { recordDuration } from "../media-duration.js";
 import * as r2 from "../r2-storage.js";
-import { signUploadToken, verifyUploadToken } from "../upload-token.js";
+import { createFolder, isRefusal, normalizeFolder, signUpload } from "../media-ops.js";
+import { verifyUploadToken } from "../upload-token.js";
 import { parseDuration } from "../video-duration.js";
-import { normalizeFolder } from "./params.js";
+import { apiKeyFrom } from "../lib/identity.js";
 import {
   type App,
-  apiKeyFrom,
+  type Ctx,
   applySessionTenant,
+  isExternal,
+  mediaOf,
   meterStorage,
+  recordRequestEvent,
+  refuseReadOnly,
   setTenant,
+  tenantOf,
 } from "./tenant.js";
 
 /**
@@ -37,9 +44,6 @@ function storedName(file: File): string {
   return stripUrlHostile(file.name.split(/[/\\]/).pop() || "").normalize("NFC");
 }
 
-const SIGN_MAX_EXPIRES_IN = 3600;
-const SIGN_DEFAULT_EXPIRES_IN = 300;
-
 export function uploadRoutes(app: App): void {
   /**
    * Mints a presigned upload token for @openinary/file-uploader. Called by the
@@ -51,28 +55,7 @@ export function uploadRoutes(app: App): void {
     const body = await c.req
       .json<{ folder?: unknown; expiresIn?: unknown }>()
       .catch(() => ({}) as Record<string, never>);
-    const folder = normalizeFolder(body.folder);
-    if (folder.split("/").some((s) => s === "." || s === "..")) {
-      return c.json({ success: false, error: "Invalid folder" }, 400);
-    }
-    const requested =
-      typeof body.expiresIn === "number" && Number.isFinite(body.expiresIn)
-        ? body.expiresIn
-        : SIGN_DEFAULT_EXPIRES_IN;
-    const expiresIn = Math.min(
-      Math.max(Math.floor(requested), 1),
-      SIGN_MAX_EXPIRES_IN,
-    );
-    const expires = Math.floor(Date.now() / 1000) + expiresIn;
-    const signature = signUploadToken({
-      userId: c.get("userId"),
-      bucketId: c.get("bucketId"),
-      folder,
-      expires,
-    });
-    // `success` isn't decoration: signUpload() treats a 200 without it as a
-    // failure and throws.
-    return c.json({ success: true, signature, expires, folder });
+    return answer(c, signUpload(tenantOf(c), body.folder, body.expiresIn));
   });
 
   app.post("/upload", async (c) => {
@@ -109,9 +92,14 @@ export function uploadRoutes(app: App): void {
       );
     } else if (!(await applySessionTenant(c))) {
       return c.json({ success: false, error: "Unauthorized" }, 401);
+    } else {
+      const refused = refuseReadOnly(c);
+      if (refused) return refused;
     }
 
     const destFolder = normalizeFolder(token ? token.folder : formData.get("folder"));
+    if (destFolder === null)
+      return c.json({ success: false, error: "Invalid folder" }, 400);
     const files = formData
       .getAll("files")
       .filter((f): f is File => f instanceof File);
@@ -144,7 +132,11 @@ export function uploadRoutes(app: App): void {
     const totalBytes = files.reduce((sum, f) => sum + f.size, 0);
     const userId = c.get("userId");
     const customerData = c.get("customerData");
-    if (!(await checkFeature(userId, "storage_mb", megabytes(totalBytes), customerData))) {
+    // An external bucket's storage is the customer's, so no storage quota.
+    if (
+      !(await isExternal(c)) &&
+      !(await checkFeature(userId, "storage_mb", megabytes(totalBytes), customerData))
+    ) {
       return c.json(
         {
           success: false,
@@ -162,6 +154,7 @@ export function uploadRoutes(app: App): void {
         size: number;
         url: string;
       }[] = [];
+      let replacedBytes = 0;
       for (const file of files) {
         const fileName = storedName(file);
         const filePath = destFolder ? `${destFolder}/${fileName}` : fileName;
@@ -169,14 +162,22 @@ export function uploadRoutes(app: App): void {
         // Parsed before the upload so a slow/failed R2 write can't leave a
         // stale duration row; slice()/arrayBuffer() don't touch file.stream().
         const seconds = isVideoExt(ext) ? await parseDuration(file, ext) : null;
+        const bucket = await mediaOf(c);
+        // Same path overwrites: bill only the difference, drop the old variants.
+        const previous = await r2.getOriginalMetadata(bucket, tenantRoot, filePath);
         await r2.uploadOriginal(
-          c.env.MEDIA_BUCKET,
+          bucket,
           tenantRoot,
           filePath,
-          file.stream(),
+          // The File, not its stream: an S3 PUT needs the length up front.
+          file,
           file.type || "application/octet-stream",
         );
         if (seconds != null) await recordDuration(`${tenantRoot}/${filePath}`, seconds);
+        if (previous) {
+          replacedBytes += previous.size;
+          forgetReplaced(bucket, `${tenantRoot}/${filePath}`, (p) => c.executionCtx.waitUntil(p));
+        }
         // `url` is echoed rather than rebuilt client-side: self-host serves
         // transforms at /t/{path}, cloud at /b/{bucketId}/t/{path}, and letting
         // the server name the delivery prefix is what keeps one component
@@ -196,7 +197,7 @@ export function uploadRoutes(app: App): void {
       // variants we choose to keep. It is priced into the per-GB rate instead
       // (the storage_mb overage in the Autumn catalog). Deleting a file purges
       // its variants too, so this overhead stays bounded by real data.
-      meterStorage(c, totalBytes);
+      meterStorage(c, totalBytes - replacedBytes);
       // Funnel step "first asset uploaded". Server-side so dashboard uploads,
       // API-key uploads and presigned-token uploads all count, under the
       // account owner's user id.
@@ -204,9 +205,11 @@ export function uploadRoutes(app: App): void {
         captureEvent("asset_uploaded", userId, {
           files: uploaded.length,
           total_mb: megabytes(totalBytes),
-          via: token ? "presigned" : apiKeyFrom(c) ? "api_key" : "dashboard",
+          via: token ? "presigned" : apiKeyFrom(c.req.raw.headers) ? "api_key" : "dashboard",
         }),
       );
+      // The feed's line, named by the first file; more fold into its count.
+      if (uploaded.length) recordRequestEvent(c, "upload", uploaded[0].path, uploaded.length);
       return c.json({ success: true, files: uploaded });
     } catch (error) {
       return c.json(
@@ -220,12 +223,9 @@ export function uploadRoutes(app: App): void {
   });
 
   app.post("/upload/createfolder", async (c) => {
-    const folderPath = normalizeFolder((await c.req.formData()).get("folder"));
-    if (!folderPath)
-      return c.json({ success: false, error: "Folder name is required" }, 400);
+    const folder = (await c.req.formData()).get("folder");
     try {
-      await r2.createFolder(c.env.MEDIA_BUCKET, c.get("tenantRoot"), folderPath);
-      return c.json({ success: true, folder: folderPath });
+      return answer(c, await createFolder(tenantOf(c), folder));
     } catch (error) {
       return c.json(
         {
@@ -236,4 +236,10 @@ export function uploadRoutes(app: App): void {
       );
     }
   });
+}
+
+/** A media-ops outcome in the { success, error } shape the uploader reads. */
+function answer(c: Ctx, outcome: object): Response {
+  if (!isRefusal(outcome)) return c.json(outcome);
+  return c.json({ success: false, error: outcome.refused.message }, outcome.refused.status);
 }

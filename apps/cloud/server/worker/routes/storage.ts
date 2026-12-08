@@ -1,42 +1,51 @@
 // /storage/*: the dashboard's file browser over one bucket's originals, and
 // the client-generated dashboard thumbnails.
 
-import { posix as path } from "node:path";
 import {
+  determineOutputFormat,
+  extOf,
+  legacyCloudKey,
+  FOLDER_SUMMARIES_MAX_PATHS,
   type FolderSummary,
   isTransformableImageExt,
   isVideoExt,
-  extOf,
-  normalizeLevelPath,
-  stripUrlHostile,
+  ORIGINAL_PATH_METADATA,
+  THUMBNAILS_MISSING_MAX_PATHS,
 } from "@openinary/core/url";
 import { clearCacheStats, getStorageStats, setStorageStats } from "../lib/bucket.js";
 import {
-  copyFile,
-  deleteFile,
-  deleteFolder,
-  moveAsset,
-  uniquePath,
-} from "../assets.js";
+  copyPath,
+  deletePath,
+  fileMetadata,
+  isRefusal,
+  listFiles,
+  movePath,
+  renamePath,
+  storageKey,
+} from "../media-ops.js";
 import {
   DASHBOARD_THUMB_FORMAT,
   thumbnailCacheKey,
 } from "../cdn/dashboard-thumbs.js";
+import { resolveStatusTarget } from "../cdn/overlay.js";
+import { recordBrowserRendition } from "../browser-renditions.js";
 import * as r2 from "../r2-storage.js";
-import { normalizeFolder, parseLevelList, parseList, storageFilePath } from "./params.js";
-import { type App, type Ctx, meterStorage } from "./tenant.js";
+import { parseLevelList, parseList, rawQuery, storageFilePath } from "./params.js";
+import { type App, type Ctx, mediaOf, tenantOf } from "./tenant.js";
 
 // A real webp thumbnail is a few to tens of KB - this just caps how much
 // unmetered R2 storage a single upload can claim (the /thumbnail route
 // deliberately never meters, so this is the only guard on that path).
 const THUMB_MAX_BLOB_BYTES = 200 * 1024;
-// One R2 head per path, so this bounds the whole batch's subrequests.
-// Mirrored client-side by the dashboard's MISSING_CHECK_BATCH_SIZE.
-const THUMBNAILS_MISSING_MAX_PATHS = 100;
-const FOLDER_SUMMARIES_MAX_PATHS = 200;
 
-const defer = (c: Ctx) => (promise: Promise<unknown>) =>
-  c.executionCtx.waitUntil(promise);
+const ERROR_NAMES = { 400: "Bad request", 404: "Not found", 409: "Conflict" } as const;
+
+/** A media-ops outcome in the shape @openinary/ui reads off self-hosted's /storage. */
+function answer(c: Ctx, outcome: object): Response {
+  if (!isRefusal(outcome)) return c.json(outcome);
+  const { status, message } = outcome.refused;
+  return c.json({ error: ERROR_NAMES[status], message }, status);
+}
 
 const badRequest = (c: Ctx, message: string) =>
   c.json({ error: "Bad request", message }, 400);
@@ -44,14 +53,9 @@ const notFound = (c: Ctx, message: string) =>
   c.json({ error: "Not found", message }, 404);
 
 export function storageRoutes(app: App): void {
-  // GET /storage?path= - one directory level.
   app.get("/storage", async (c) => {
-    const levelPath = normalizeLevelPath(c.req.query("path") ?? "");
-    if (levelPath === null) return badRequest(c, "Invalid path");
     try {
-      return c.json(
-        await r2.listLevel(c.env.MEDIA_BUCKET, c.get("tenantRoot"), levelPath),
-      );
+      return answer(c, await listFiles(tenantOf(c), c.req.query("path") ?? ""));
     } catch (error) {
       console.error("Failed to list storage contents", error);
       return c.json({ error: "Failed to list storage contents" }, 500);
@@ -60,7 +64,7 @@ export function storageRoutes(app: App): void {
 
   // Fixed sub-paths, registered before the generic "/storage/*" routes below.
   app.get("/storage/folder-summaries", async (c) => {
-    const paths = parseLevelList(c.req.query("paths"), FOLDER_SUMMARIES_MAX_PATHS);
+    const paths = parseLevelList(rawQuery(c.req.url, "paths"), FOLDER_SUMMARIES_MAX_PATHS);
     if (typeof paths === "string") return badRequest(c, paths);
     if (paths.length === 0) return c.json({ summaries: {} });
     try {
@@ -73,7 +77,7 @@ export function storageRoutes(app: App): void {
             async (folderPath) =>
               [
                 folderPath,
-                await r2.folderSummary(c.env.MEDIA_BUCKET, tenantRoot, folderPath),
+                await r2.folderSummary((await mediaOf(c)), tenantRoot, folderPath),
               ] as const,
           ),
         );
@@ -92,7 +96,7 @@ export function storageRoutes(app: App): void {
   // the key its dashboard previews ask for already in the transform cache?
   // Nothing else would ever backfill it.
   app.get("/storage/thumbnails-missing", async (c) => {
-    const requested = parseList(c.req.query("paths"), THUMBNAILS_MISSING_MAX_PATHS);
+    const requested = parseList(rawQuery(c.req.url, "paths"), THUMBNAILS_MISSING_MAX_PATHS);
     if (typeof requested === "string") return badRequest(c, requested);
     if (requested.length === 0) return c.json({ missing: [] });
     const tenantRoot = c.get("tenantRoot");
@@ -102,7 +106,7 @@ export function storageRoutes(app: App): void {
           const ext = extOf(filePath);
           const isImage = isTransformableImageExt(ext);
           if (!isImage && !isVideoExt(ext)) return null;
-          const head = await c.env.MEDIA_BUCKET.head(
+          const head = await (await mediaOf(c)).head(
             thumbnailCacheKey(`${tenantRoot}/${filePath}`, isImage),
           );
           return head ? null : filePath;
@@ -129,17 +133,10 @@ export function storageRoutes(app: App): void {
   app.post("/storage/stats/recalculate", async (c) => {
     const tenantRoot = c.get("tenantRoot");
     try {
-      const originals = await r2.listOriginals(c.env.MEDIA_BUCKET, tenantRoot);
-      const cacheObjects = await r2.listCacheForTenant(c.env.MEDIA_BUCKET, tenantRoot);
+      const media = await mediaOf(c);
       const stats = {
-        storage: {
-          size: originals.reduce((sum, o) => sum + o.size, 0),
-          fileCount: originals.length,
-        },
-        cache: {
-          size: cacheObjects.reduce((sum, o) => sum + o.size, 0),
-          fileCount: cacheObjects.length,
-        },
+        storage: r2.footprint(await r2.listOriginals(media, tenantRoot)),
+        cache: r2.footprint(await r2.listCacheForTenant(media, tenantRoot)),
       };
       const updatedAt = await setStorageStats(c.get("bucketId"), stats);
       return c.json({ ...stats, updatedAt });
@@ -151,7 +148,7 @@ export function storageRoutes(app: App): void {
 
   app.post("/storage/cache/clear", async (c) => {
     try {
-      await r2.deleteCacheForTenant(c.env.MEDIA_BUCKET, c.get("tenantRoot"));
+      await r2.deleteCacheForTenant((await mediaOf(c)), c.get("tenantRoot"));
       await clearCacheStats(c.get("bucketId"));
       return c.body(null, 204);
     } catch (error) {
@@ -163,7 +160,7 @@ export function storageRoutes(app: App): void {
   app.get("/storage/folders", async (c) => {
     try {
       return c.json({
-        folders: await r2.listFolderPaths(c.env.MEDIA_BUCKET, c.get("tenantRoot")),
+        folders: await r2.listFolderPaths((await mediaOf(c)), c.get("tenantRoot")),
       });
     } catch (error) {
       console.error("Failed to list storage folders", error);
@@ -171,59 +168,28 @@ export function storageRoutes(app: App): void {
     }
   });
 
-  // GET /storage/{path}/metadata
+  // The Home's "Recent uploads" and "+N this week" (r2.listRecent).
+  app.get("/storage/recent", async (c) => {
+    const limit = Math.max(1, Math.min(20, Number(c.req.query("limit")) || 5));
+    try {
+      return c.json(await r2.listRecent(await mediaOf(c), c.get("tenantRoot"), limit));
+    } catch (error) {
+      console.error("Failed to list recent files", error);
+      return c.json({ error: "Failed to list recent files" }, 500);
+    }
+  });
+
   app.get("/storage/*", async (c) => {
     const requestPath = new URL(c.req.url).pathname;
     if (!requestPath.endsWith("/metadata")) return c.notFound();
-    const filePath = storageFilePath(requestPath, /\/metadata$/);
-    if (!filePath) return badRequest(c, "File path is required");
-    const metadata = await r2.getOriginalMetadata(
-      c.env.MEDIA_BUCKET,
-      c.get("tenantRoot"),
-      filePath,
-    );
-    if (!metadata) return notFound(c, "File not found");
-    return c.json(metadata);
+    return answer(c, await fileMetadata(tenantOf(c), storageFilePath(requestPath, /\/metadata$/)));
   });
 
-  // DELETE /storage/* - a file (with everything derived from it) or a whole
-  // folder, recursively.
-  app.delete("/storage/*", async (c) => {
-    const filePath = storageFilePath(new URL(c.req.url).pathname);
-    if (!filePath) return badRequest(c, "File path is required");
-    const bucket = c.env.MEDIA_BUCKET;
-    const tenantRoot = c.get("tenantRoot");
-    // File first: null means no such object, which is the only case where the
-    // path might name a folder instead.
-    const deleted = await deleteFile(bucket, tenantRoot, filePath);
-    if (deleted) {
-      meterStorage(c, -deleted.bytes);
-      return c.json({
-        success: true,
-        message: "Asset deleted successfully",
-        details: {
-          jobsDeleted: deleted.jobsDeleted,
-          cloudCacheFilesDeleted: deleted.cloudCacheFilesDeleted,
-          localCacheFilesDeleted: 0,
-        },
-      });
-    }
-    if (!(await r2.folderExists(bucket, tenantRoot, filePath)))
-      return notFound(c, "File not found");
-    meterStorage(c, -(await deleteFolder(bucket, tenantRoot, filePath, defer(c))));
-    // Same shape as self-hosted's folder delete, which reports no counters.
-    return c.json({
-      success: true,
-      message: "Asset deleted successfully",
-      details: {
-        jobsDeleted: 0,
-        localCacheFilesDeleted: 0,
-        cloudCacheFilesDeleted: 0,
-      },
-    });
-  });
+  app.delete("/storage/*", async (c) =>
+    answer(c, await deletePath(tenantOf(c), storageFilePath(new URL(c.req.url).pathname))),
+  );
 
-  // PATCH /storage/* { name } - rename in place.
+  // PATCH /storage/* { name }
   app.patch("/storage/*", async (c) => {
     const filePath = storageFilePath(new URL(c.req.url).pathname);
     if (!filePath) return badRequest(c, "File path is required");
@@ -233,36 +199,7 @@ export function storageRoutes(app: App): void {
     } catch {
       return badRequest(c, "Invalid JSON body");
     }
-    const newName =
-      typeof body.name === "string"
-        ? stripUrlHostile(body.name.trim()).normalize("NFC")
-        : "";
-    if (!newName || newName.includes("/") || newName.includes("\\"))
-      return badRequest(c, "A valid name is required");
-    const dir = path.dirname(filePath);
-    const newPath = dir === "." ? newName : `${dir}/${newName}`;
-    const bucket = c.env.MEDIA_BUCKET;
-    const tenantRoot = c.get("tenantRoot");
-    const isFile = await r2.existsOriginal(bucket, tenantRoot, filePath);
-    const isFolder =
-      !isFile && (await r2.folderExists(bucket, tenantRoot, filePath));
-    if (!isFile && !isFolder) return notFound(c, "File or folder not found");
-    if (newPath !== filePath) {
-      const taken =
-        (await r2.existsOriginal(bucket, tenantRoot, newPath)) ||
-        (await r2.folderExists(bucket, tenantRoot, newPath));
-      if (taken) {
-        return c.json(
-          {
-            error: "Conflict",
-            message: "A file or folder with that name already exists",
-          },
-          409,
-        );
-      }
-    }
-    await moveAsset(bucket, tenantRoot, filePath, newPath, { folder: isFolder }, defer(c));
-    return c.json({ success: true, path: newPath });
+    return answer(c, await renamePath(tenantOf(c), filePath, body.name));
   });
 
   // POST /storage/*/copy, /storage/*/move { destination? }, and
@@ -272,43 +209,15 @@ export function storageRoutes(app: App): void {
   app.post("/storage/*", async (c) => {
     const requestPath = new URL(c.req.url).pathname;
     if (requestPath.endsWith("/thumbnail")) return uploadThumbnail(c, requestPath);
-    const isCopy = requestPath.endsWith("/copy");
-    const isMove = requestPath.endsWith("/move");
-    if (!isCopy && !isMove) return c.notFound();
+    if (requestPath.endsWith("/rendition")) return uploadRendition(c, requestPath);
     const filePath = storageFilePath(requestPath, /\/(copy|move)$/);
-    if (!filePath) return badRequest(c, "File path is required");
-    const bucket = c.env.MEDIA_BUCKET;
-    const tenantRoot = c.get("tenantRoot");
-    const isFile = await r2.existsOriginal(bucket, tenantRoot, filePath);
-    const isFolder =
-      !isFile && isMove && (await r2.folderExists(bucket, tenantRoot, filePath));
-    if (!isFile && !isFolder) return notFound(c, "File not found");
-
-    const dir = path.dirname(filePath);
-    const sourceDir = dir === "." ? "" : dir;
-    if (isCopy) {
-      const copied = await copyFile(bucket, tenantRoot, filePath, sourceDir);
-      meterStorage(c, copied.bytes);
-      return c.json({ success: true, path: copied.path });
-    }
-
+    if (requestPath.endsWith("/copy")) return answer(c, await copyPath(tenantOf(c), filePath));
+    if (!requestPath.endsWith("/move")) return c.notFound();
     // No body means move to root.
     const body = await c.req
       .json<{ destination?: unknown }>()
       .catch(() => ({}) as { destination?: unknown });
-    const targetDir = normalizeFolder(body.destination);
-    if (targetDir === sourceDir)
-      return badRequest(c, "File is already in that folder");
-    // Stripped even though it comes from a key that already exists: a move
-    // heals a hostile name instead of carrying the breakage across, which only
-    // ever renames a file that was unreachable anyway.
-    const baseName = stripUrlHostile(path.basename(filePath));
-    const candidate = targetDir ? `${targetDir}/${baseName}` : baseName;
-    const newPath = isFolder
-      ? candidate
-      : await uniquePath(bucket, tenantRoot, candidate);
-    await moveAsset(bucket, tenantRoot, filePath, newPath, { folder: isFolder }, defer(c));
-    return c.json({ success: true, path: newPath });
+    return answer(c, await movePath(tenantOf(c), filePath, body.destination));
   });
 }
 
@@ -318,9 +227,9 @@ export function storageRoutes(app: App): void {
 // preview renders at all: that path 404s dashboard segments rather than
 // waking the container. Never metered: this cost is ours, not the account's.
 async function uploadThumbnail(c: Ctx, requestPath: string): Promise<Response> {
-  const filePath = storageFilePath(requestPath, /\/thumbnail$/);
-  if (!filePath) return badRequest(c, "File path is required");
-  const bucket = c.env.MEDIA_BUCKET;
+  const filePath = storageKey(storageFilePath(requestPath, /\/thumbnail$/));
+  if (isRefusal(filePath)) return badRequest(c, filePath.refused.message);
+  const bucket = (await mediaOf(c));
   const tenantRoot = c.get("tenantRoot");
   const ext = extOf(filePath);
   const isImage = isTransformableImageExt(ext);
@@ -334,7 +243,49 @@ async function uploadThumbnail(c: Ctx, requestPath: string): Promise<Response> {
   const fullPath = `${tenantRoot}/${filePath}`;
   await bucket.put(thumbnailCacheKey(fullPath, isImage), await blob.arrayBuffer(), {
     httpMetadata: { contentType: `image/${DASHBOARD_THUMB_FORMAT}` },
-    customMetadata: { "x-original-path": encodeURIComponent(fullPath) },
+    customMetadata: { [ORIGINAL_PATH_METADATA]: encodeURIComponent(fullPath) },
   });
   return c.json({ success: true });
+}
+
+// The Videos playground's transforms and nothing else: its three widths, a
+// trim, a container format. Anything wider is a real transform, the engine's.
+const RENDITION_TOKEN = /^(w_(640|1280|1920)|so_\d{1,5}(\.\d)?|eo_\d{1,5}(\.\d)?|f_(mp4|webm))$/;
+const RENDITION_MAX_BYTES = 100 * 1024 * 1024;
+
+// POST /storage/*/rendition { segment, video } - a Videos playground rendition
+// the browser encoded (Mediabunny), written into the transform cache under
+// the key cdn/serve.ts and /video-status look up for that segment, so the
+// URL serves it from R2 and the container is never woken. Same footing as
+// /thumbnail: never metered, since no transform ran on our side.
+// ponytail: every trim is its own key, so a file can hold many of these;
+// count them per file if that is ever abused.
+async function uploadRendition(c: Ctx, requestPath: string): Promise<Response> {
+  const filePath = storageKey(storageFilePath(requestPath, /\/rendition$/));
+  if (isRefusal(filePath)) return badRequest(c, filePath.refused.message);
+  if (!isVideoExt(extOf(filePath))) return badRequest(c, "Unsupported file type");
+  const form = await c.req.formData();
+  const segment = form.get("segment");
+  const video = form.get("video");
+  if (typeof segment !== "string" || !segment.split(",").every((t) => RENDITION_TOKEN.test(t)))
+    return badRequest(c, "Unsupported rendition");
+  if (!(video instanceof File)) return badRequest(c, 'Missing "video" rendition');
+  const format = determineOutputFormat(extOf(filePath), /(?:^|,)f_(\w+)/.exec(segment)?.[1]).format;
+  if (video.type !== `video/${format}`) return badRequest(c, `The rendition must be ${format}`);
+  const bucket = await mediaOf(c);
+  const tenantRoot = c.get("tenantRoot");
+  const original = await r2.getOriginalMetadata(bucket, tenantRoot, filePath);
+  if (!original) return notFound(c, "File not found");
+  // A rendition never outweighs its source by much; this caps what one upload can store.
+  if (video.size === 0 || video.size > Math.min(RENDITION_MAX_BYTES, original.size * 2))
+    return badRequest(c, "Rendition too large");
+  const { filePath: fullPath, params } = resolveStatusTarget(tenantRoot, `${segment}/${filePath}`);
+  const key = legacyCloudKey(fullPath, params);
+  await bucket.put(key, await video.arrayBuffer(), {
+    httpMetadata: { contentType: video.type },
+    customMetadata: { [ORIGINAL_PATH_METADATA]: encodeURIComponent(fullPath) },
+  });
+  // Listed in the asset detail's Renditions, which no job row would reach.
+  await recordBrowserRendition(bucket, `${tenantRoot}/${filePath}`, { segment, key, size: video.size, savedAt: Date.now() });
+  return c.json({ success: true, size: video.size });
 }

@@ -1,17 +1,28 @@
 // What happens to everything derived from a stored original when the original
-// is deleted, renamed, moved or copied: its R2 object, its cached derivatives,
-// its video jobs and its media_duration row move together, so no caller can
-// leave one behind. Storage metering stays with the caller, which knows whose
-// account to credit.
+// is deleted, renamed, moved or copied: its R2 object, its cached derivatives
+// and its media_duration row go together, so no caller can leave one behind.
+// Video jobs are deleted with the file but not moved with it: a move purges
+// the derivatives they produced, so at the new path they would report a
+// "completed" video that no longer exists. Storage metering stays with the
+// caller, which knows whose account to credit.
 
 import { posix as path } from "node:path";
-import { getUniqueFilePath, stripUrlHostile } from "@openinary/core/url";
+import {
+  extOf,
+  getUniqueFilePath,
+  isTransformableImageExt,
+  isVideoExt,
+  ORIGINAL_PATH_METADATA,
+  stripUrlHostile,
+} from "@openinary/core/url";
+import { thumbnailCacheKey } from "./cdn/dashboard-thumbs.js";
 import {
   copyDuration,
   deleteDuration,
   deleteDurationsUnder,
   moveDuration,
 } from "./media-duration.js";
+import type { MediaSweep } from "./bindings.js";
 import * as r2 from "./r2-storage.js";
 import { deleteVideoJobs, deleteVideoJobsUnder } from "./video-jobs.js";
 
@@ -68,7 +79,17 @@ export async function deleteFile(
   return { bytes: meta.size, jobsDeleted, cloudCacheFilesDeleted };
 }
 
-/** A folder, recursively. Returns the bytes freed. */
+/**
+ * After an upload overwrote a file: drops what was derived from the old bytes
+ * (cached variants, video jobs), so nothing serves the previous version.
+ * Deferred like a move's purge: the upload already succeeded.
+ */
+export function forgetReplaced(bucket: R2Bucket, fullPath: string, defer: Defer): void {
+  purgeCache(bucket, fullPath, defer);
+  defer(deleteVideoJobs(fullPath).catch((error) => console.error("Failed to drop video jobs", error)));
+}
+
+/** Returns the bytes freed. */
 export async function deleteFolder(
   bucket: R2Bucket,
   tenantRoot: string,
@@ -94,7 +115,7 @@ export async function deleteFolder(
  * Queue if a tenant ever outgrows that.
  */
 export async function deleteTenant(
-  bucket: R2Bucket,
+  bucket: MediaSweep,
   tenantRoot: string,
 ): Promise<number> {
   const { bytes } = await r2.deleteFolder(bucket, tenantRoot, "");
@@ -113,10 +134,36 @@ export async function moveAsset(
   { folder }: { folder: boolean },
   defer: Defer,
 ): Promise<void> {
-  if (folder) await r2.renameFolder(bucket, tenantRoot, from, to);
-  else await r2.renameOriginal(bucket, tenantRoot, from, to);
+  const files = folder
+    ? (await r2.renameFolder(bucket, tenantRoot, from, to)).map((rel) => [`${from}/${rel}`, `${to}/${rel}`])
+    : (await r2.renameOriginal(bucket, tenantRoot, from, to), [[from, to]]);
   await moveDuration(`${tenantRoot}/${from}`, `${tenantRoot}/${to}`, { folder });
-  purgeCache(bucket, `${tenantRoot}/${from}`, defer);
+  // Thumbnails first, then the purge: it sweeps whatever still names the old path.
+  const carried = (async () => {
+    for (const [a, b] of files) await carryThumbnail(bucket, `${tenantRoot}/${a}`, `${tenantRoot}/${b}`);
+  })().catch((error) => console.error("Failed to carry thumbnails", error));
+  defer(
+    carried
+      .then(() => r2.deleteCachedTransformations(bucket, `${tenantRoot}/${from}`))
+      .catch((error) => console.error("Failed to purge cache", error)),
+  );
+}
+
+/**
+ * Dashboard thumbnails are made in the browser, once, and keyed by path: a
+ * move would otherwise leave the asset without one until someone opens its
+ * folder and the browser makes it again. Same bytes, new key and path.
+ */
+async function carryThumbnail(bucket: R2Bucket, fromFull: string, toFull: string): Promise<void> {
+  const ext = extOf(fromFull);
+  const isImage = isTransformableImageExt(ext);
+  if (!isImage && !isVideoExt(ext)) return;
+  const thumb = await bucket.get(thumbnailCacheKey(fromFull, isImage));
+  if (!thumb) return;
+  await bucket.put(thumbnailCacheKey(toFull, isImage), await thumb.arrayBuffer(), {
+    httpMetadata: thumb.httpMetadata,
+    customMetadata: { ...thumb.customMetadata, [ORIGINAL_PATH_METADATA]: encodeURIComponent(toFull) },
+  });
 }
 
 /**

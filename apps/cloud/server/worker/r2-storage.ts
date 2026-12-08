@@ -10,13 +10,16 @@
 
 import {
   DEFAULT_MEDIA_PREFIX,
+  DERIVATIVE_PREFIX,
   deriveFolderPaths as deriveRelativeFolderPaths,
   FOLDER_SUMMARY_MAX_KEYS,
   shapeFolderSummary,
   shapeLevel,
   type FolderSummary,
   type LevelFile,
+  ORIGINAL_PATH_METADATA,
 } from "@openinary/core/url";
+import type { MediaSweep, SweptObject } from "./bindings.js";
 
 type OriginalMetadata = {
   size: number;
@@ -93,10 +96,10 @@ export async function folderSummary(
 
 // Full (non-delimited) listing under a raw prefix, all cursor pages merged.
 async function listAll(
-  bucket: R2Bucket,
+  bucket: MediaSweep,
   prefix: string,
-): Promise<R2Object[]> {
-  const objects: R2Object[] = [];
+): Promise<SweptObject[]> {
+  const objects: SweptObject[] = [];
   let cursor: string | undefined;
   do {
     const page = await bucket.list({ prefix, cursor, limit: 1000 });
@@ -106,11 +109,16 @@ async function listAll(
   return objects;
 }
 
+/** Total size and count of a listing (originals, or a tenant's cache). */
+export function footprint(objects: readonly SweptObject[]): { size: number; fileCount: number } {
+  return { size: objects.reduce((sum, o) => sum + o.size, 0), fileCount: objects.length };
+}
+
 /** Every original of one tenant, folder markers left out. */
 export async function listOriginals(
-  bucket: R2Bucket,
+  bucket: MediaSweep,
   tenantRoot: string,
-): Promise<R2Object[]> {
+): Promise<SweptObject[]> {
   const objects = await listAll(bucket, publicPrefix(tenantRoot, ""));
   return objects.filter((obj) => !obj.key.endsWith("/"));
 }
@@ -239,27 +247,31 @@ export async function renameOriginal(
 // ponytail: sequential get+put+delete per object (mirrors core's own
 // renameFolder loop) - the 1000-subrequest/request ceiling caps this at
 // roughly 300 objects per folder; batch or move to a Queue if that's hit.
+/** Returns the moved keys, relative to the folder. */
 export async function renameFolder(
   bucket: R2Bucket,
   tenantRoot: string,
   oldFolderPath: string,
   newFolderPath: string,
-): Promise<void> {
+): Promise<string[]> {
   const prefix = publicPrefix(tenantRoot, oldFolderPath);
   const newPrefix = publicPrefix(tenantRoot, newFolderPath);
   const objects = await listAll(bucket, prefix);
+  const moved: string[] = [];
   for (const obj of objects) {
     const relativeKey = obj.key.slice(prefix.length);
     await copyObject(bucket, obj.key, `${newPrefix}${relativeKey}`);
     await bucket.delete(obj.key);
+    moved.push(relativeKey);
   }
+  return moved;
 }
 
 // Deletes every object under a folder prefix (marker + contents). Returns
 // the number of keys deleted and their total size, mirroring core's
 // deleteFolder plus the byte count callers need for storage-quota tracking.
 export async function deleteFolder(
-  bucket: R2Bucket,
+  bucket: MediaSweep,
   tenantRoot: string,
   folderPath: string,
 ): Promise<{ count: number; bytes: number }> {
@@ -280,21 +292,21 @@ export async function deleteFolder(
 // per-bucket numbers in /storage/stats since a full cache/ scan is too
 // expensive to do on every read (see shared/db/schema/bucket.ts).
 export async function listCacheForTenant(
-  bucket: R2Bucket,
+  bucket: MediaSweep,
   tenantRoot: string,
-): Promise<R2Object[]> {
+): Promise<SweptObject[]> {
   const prefix = encodeURIComponent(`${tenantRoot}/`);
-  const matches: R2Object[] = [];
+  const matches: SweptObject[] = [];
   let cursor: string | undefined;
   do {
     const page = await bucket.list({
-      prefix: "cache/",
+      prefix: DERIVATIVE_PREFIX,
       cursor,
       limit: 1000,
       include: ["customMetadata"],
     });
     for (const obj of page.objects) {
-      if (obj.customMetadata?.["x-original-path"]?.startsWith(prefix))
+      if (obj.customMetadata?.[ORIGINAL_PATH_METADATA]?.startsWith(prefix))
         matches.push(obj);
     }
     cursor = page.truncated ? page.cursor : undefined;
@@ -303,7 +315,7 @@ export async function listCacheForTenant(
 }
 
 export async function deleteCacheForTenant(
-  bucket: R2Bucket,
+  bucket: MediaSweep,
   tenantRoot: string,
 ): Promise<{ count: number; bytes: number }> {
   const objects = await listCacheForTenant(bucket, tenantRoot);
@@ -337,13 +349,13 @@ export async function deleteCachedTransformations(
   let cursor: string | undefined;
   do {
     const page = await bucket.list({
-      prefix: "cache/",
+      prefix: DERIVATIVE_PREFIX,
       cursor,
       limit: 1000,
       include: ["customMetadata"],
     });
     for (const obj of page.objects) {
-      const original = obj.customMetadata?.["x-original-path"];
+      const original = obj.customMetadata?.[ORIGINAL_PATH_METADATA];
       if (original === target || original?.startsWith(folderPrefix))
         keysToDelete.push(obj.key);
     }
@@ -354,4 +366,35 @@ export async function deleteCachedTransformations(
     await bucket.delete(keysToDelete.slice(i, i + 1000));
   }
   return keysToDelete.length;
+}
+
+/**
+ * The newest originals of one tenant and how many arrived in the last seven
+ * days: the Home's "Recent uploads" and "+N this week". Reads at most
+ * RECENT_MAX_PAGES pages of the listing; past that `truncated` is set and the
+ * answer covers the files read.
+ */
+const RECENT_MAX_PAGES = 20;
+export async function listRecent(bucket: R2Bucket, tenantRoot: string, limit: number) {
+  const prefix = publicPrefix(tenantRoot, "");
+  const weekAgo = Date.now() - 7 * 86_400_000;
+  const files: { name: string; path: string; size: number; mtime: string }[] = [];
+  let week = 0;
+  let size = 0;
+  let cursor: string | undefined;
+  let pages = 0;
+  do {
+    const page = await bucket.list({ prefix, cursor, limit: 1000 });
+    for (const obj of page.objects) {
+      if (obj.key.endsWith("/")) continue;
+      const path = obj.key.slice(prefix.length);
+      const uploaded = obj.uploaded ?? new Date(0);
+      if (uploaded.getTime() >= weekAgo) week++;
+      size += obj.size;
+      files.push({ name: path.slice(path.lastIndexOf("/") + 1), path, size: obj.size, mtime: uploaded.toISOString() });
+    }
+    cursor = page.truncated ? page.cursor : undefined;
+  } while (cursor && ++pages < RECENT_MAX_PAGES);
+  files.sort((a, b) => b.mtime.localeCompare(a.mtime));
+  return { files: files.slice(0, limit), week, total: files.length, size, truncated: !!cursor };
 }

@@ -1,31 +1,24 @@
 import { Hono } from "hono";
 import { TransformService } from "../services/transform.service";
 import type { RouteDeps } from "../config/deps";
-import {
-  pathBelowMount,
-  prefersPlayableOriginal,
-  remoteSourceUrl,
-  respond,
-} from "./delivery";
+import { pathBelowMount, prefersPlayableOriginal, remoteSourceUrl, respond } from "./delivery";
+import { splitTransformPath } from "../url/grammar";
 import logger, { serializeError } from "../utils/logger";
 
-export function createTransformRoute(deps: RouteDeps) {
-  const transformService = new TransformService(
-    deps.storage,
-    deps.queue,
-    deps.paths,
-    deps.defaults,
-  );
+/** `urlPrefix`: where the app mounts this bucket's routes, see TransformService. */
+export function createTransformRoute(deps: RouteDeps, urlPrefix = "") {
+  const transformService = new TransformService(deps.storage, deps.queue, deps.paths, urlPrefix, deps.defaults);
   const t = new Hono();
 
   t.get("/*", async (c) => {
-    const path = `/t/${pathBelowMount(c)}`;
+    const path = pathBelowMount(c);
     try {
       const result = await transformService.transform({
-        path,
+        ...splitTransformPath(path),
         userAgent: c.req.header("User-Agent") ?? "",
         acceptHeader: c.req.header("Accept"),
         sourceUrl: remoteSourceUrl(c, deps.allowRemoteSource ?? false),
+        range: c.req.header("Range"),
         preferOriginal: prefersPlayableOriginal(c),
       });
       return respond(c, result, path);

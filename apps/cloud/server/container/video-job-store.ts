@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import type {
-  JobStats,
-  JobStatus,
-  VideoJobRecord,
-  VideoJobStore,
+import {
+  type JobStats,
+  type JobStatus,
+  TRANSFORMATION_PRIORITY,
+  type VideoJobRecord,
+  type VideoJobStore,
 } from "@openinary/core";
-import { eq } from "drizzle-orm";
+import { and, eq, gte, inArray, isNotNull, isNull, lt, or } from "drizzle-orm";
 import type { db as Db } from "../shared/db/index.js";
 import { videoJob } from "../shared/db/schema/video-job.js";
 import { meterJob } from "../shared/video-metering.js";
@@ -34,7 +35,7 @@ function fromRow(row: typeof videoJob.$inferSelect): VideoJobRecord {
     file_path: row.filePath,
     params_json: row.paramsJson,
     cache_path: row.cachePath,
-    status: row.status as JobStatus,
+    status: row.status,
     priority: row.priority,
     progress: row.progress,
     error: row.error,
@@ -50,12 +51,14 @@ function fromRow(row: typeof videoJob.$inferSelect): VideoJobRecord {
  * VideoJobStore backed by an in-memory Map, mirrored in the background to
  * the `video_job` Postgres table so jobs survive a restart/redeploy.
  *
- * @openinary/core calls every VideoJobStore method synchronously (see
- * VideoWorker's polling loop and VideoJobQueue.addJob/getJob/getJobByPath -
- * none of those call sites `await` the store), so a network-backed store
- * can't implement this interface directly: every read has to return
- * immediately. The Map is therefore the actual source of truth for every
- * method below; Postgres writes are fire-and-forget background mirrors.
+ * The VideoJobStore interface is async, but this store still answers from
+ * the Map: the container's VideoWorker polls the store every few seconds and
+ * every video request looks its job up, and over neon-http each of those
+ * would be an HTTPS round trip to Neon (and would keep Neon's compute from
+ * ever suspending). The Map is therefore the actual source of truth for
+ * every method below (each one resolves without awaiting anything, so its
+ * read-modify-write stays atomic); Postgres writes are fire-and-forget
+ * background mirrors, so a slow or failing write never fails a job.
  * Call `hydrate()` once at startup, before wiring this into
  * `new VideoJobQueue(store)`, to repopulate the Map from Postgres.
  *
@@ -63,17 +66,42 @@ function fromRow(row: typeof videoJob.$inferSelect): VideoJobRecord {
  * does not coordinate multiple concurrent server instances - each keeps
  * its own in-memory Map, so `getNextPendingJob` can't dedupe claims across
  * instances the way `FOR UPDATE SKIP LOCKED` would.
+ *
+ * Retention is two clocks. The Map drops finished jobs after core's
+ * cleanupHours (cleanupOldJobs), which keeps the container's memory bounded.
+ * Postgres keeps them PG_RETENTION_MS: the dashboard's activity tab and the
+ * 14-day speed stats (worker/processing-eta.ts) read them from there.
  */
+const PG_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
+// Core's default cleanupHours: what hydrate() loads back into the Map. The
+// first cleanupOldJobs afterwards trims to the configured value anyway.
+const HYDRATE_WINDOW_MS = 24 * 60 * 60 * 1000;
+// At most this often: a query on every 10-minute cleanup tick would keep
+// Neon's compute from ever suspending while the container is awake.
+const PG_RETENTION_EVERY_MS = 60 * 60 * 1000;
+const PG_RETENTION_BATCH = 1000;
+
 export class PgVideoJobStore implements VideoJobStore {
   private jobs = new Map<string, VideoJobRecord>();
+  private retentionRanAt = 0;
 
   constructor(private db: typeof Db) {}
 
+  /** Unfinished jobs, and the ones finished within HYDRATE_WINDOW_MS. */
   async hydrate(): Promise<void> {
-    const rows = await this.db.select().from(videoJob);
+    const rows = await this.db
+      .select()
+      .from(videoJob)
+      .where(
+        or(
+          isNull(videoJob.completedAt),
+          gte(videoJob.completedAt, Date.now() - HYDRATE_WINDOW_MS),
+        ),
+      );
     for (const row of rows) {
       this.jobs.set(row.id, fromRow(row));
     }
+    this.persistRetention();
   }
 
   private persistUpsert(job: VideoJobRecord): void {
@@ -95,12 +123,33 @@ export class PgVideoJobStore implements VideoJobStore {
       });
   }
 
-  createJob(
+  /**
+   * Finished rows past PG_RETENTION_MS, whether or not the Map still holds
+   * them: hydrate() loads only the last day. Throttled, and bounded to one
+   * batch per run.
+   */
+  private persistRetention(now = Date.now()): void {
+    if (now - this.retentionRanAt < PG_RETENTION_EVERY_MS) return;
+    this.retentionRanAt = now;
+    const expired = this.db
+      .select({ id: videoJob.id })
+      .from(videoJob)
+      .where(and(isNotNull(videoJob.completedAt), lt(videoJob.completedAt, now - PG_RETENTION_MS)))
+      .limit(PG_RETENTION_BATCH);
+    this.db
+      .delete(videoJob)
+      .where(inArray(videoJob.id, expired))
+      .catch((error: unknown) => {
+        console.error("Failed to delete expired video jobs", error);
+      });
+  }
+
+  async createJob(
     filePath: string,
     params: Record<string, string>,
     cachePath: string,
-    priority = 2,
-  ): string {
+    priority = TRANSFORMATION_PRIORITY,
+  ): Promise<string> {
     // Verbatim JSON.stringify of core's params, in the parser's insertion
     // order: the Worker finds this row for /video-status and the 202 estimate
     // by serializing its own deliveryTarget parse of the same URL the same way
@@ -137,7 +186,7 @@ export class PgVideoJobStore implements VideoJobStore {
     return job.id;
   }
 
-  getNextPendingJob(): VideoJobRecord | null {
+  async getNextPendingJob(): Promise<VideoJobRecord | null> {
     const pending = [...this.jobs.values()]
       .filter((job) => job.status === "pending")
       .sort((a, b) => a.priority - b.priority || a.created_at - b.created_at);
@@ -151,12 +200,12 @@ export class PgVideoJobStore implements VideoJobStore {
     return { ...job };
   }
 
-  updateJobStatus(
+  async updateJobStatus(
     jobId: string,
     status: JobStatus,
     progress?: number,
     error?: string,
-  ): void {
+  ): Promise<void> {
     const job = this.jobs.get(jobId);
     if (!job) {
       return;
@@ -183,12 +232,12 @@ export class PgVideoJobStore implements VideoJobStore {
 
   /**
    * Bills the container time this job consumed now, instead of leaving it to
-   * the Worker's hourly cron. The cron still sweeps anything this misses (a
+   * the Worker's six-hourly cron. The cron still sweeps anything this misses (a
    * crash before the claim, a job closed by an older build); meterJob's claim
    * is what keeps the two from billing the same job twice.
    *
-   * Fire-and-forget like every other write in this class - @openinary/core
-   * calls updateJobStatus synchronously and never awaits it.
+   * Fire-and-forget like every other write in this class, so billing never
+   * delays or fails the job's own status update.
    */
   private meter(job: VideoJobRecord): void {
     meterJob(this.db, {
@@ -201,10 +250,10 @@ export class PgVideoJobStore implements VideoJobStore {
     });
   }
 
-  getJobByFileAndParams(
+  async getJobByFileAndParams(
     filePath: string,
     params: Record<string, string>,
-  ): VideoJobRecord | null {
+  ): Promise<VideoJobRecord | null> {
     const paramsJson = JSON.stringify(params);
     const matches = [...this.jobs.values()]
       .filter(
@@ -214,12 +263,12 @@ export class PgVideoJobStore implements VideoJobStore {
     return matches[0] ? { ...matches[0] } : null;
   }
 
-  getJobById(jobId: string): VideoJobRecord | null {
+  async getJobById(jobId: string): Promise<VideoJobRecord | null> {
     const job = this.jobs.get(jobId);
     return job ? { ...job } : null;
   }
 
-  getJobStats(): JobStats {
+  async getJobStats(): Promise<JobStats> {
     const stats: JobStats = {
       total: 0,
       pending: 0,
@@ -237,20 +286,20 @@ export class PgVideoJobStore implements VideoJobStore {
     return stats;
   }
 
-  getRecentJobs(limit = 50, offset = 0): VideoJobRecord[] {
+  async getRecentJobs(limit = 50, offset = 0): Promise<VideoJobRecord[]> {
     return [...this.jobs.values()]
       .sort((a, b) => b.created_at - a.created_at)
       .slice(offset, offset + limit);
   }
 
-  getJobsByStatus(status: JobStatus, limit = 50): VideoJobRecord[] {
+  async getJobsByStatus(status: JobStatus, limit = 50): Promise<VideoJobRecord[]> {
     return [...this.jobs.values()]
       .filter((job) => job.status === status)
       .sort((a, b) => b.created_at - a.created_at)
       .slice(0, limit);
   }
 
-  countProcessingJobs(): number {
+  async countProcessingJobs(): Promise<number> {
     let count = 0;
     for (const job of this.jobs.values()) {
       if (job.status === "processing") count++;
@@ -258,7 +307,7 @@ export class PgVideoJobStore implements VideoJobStore {
     return count;
   }
 
-  cleanupOldJobs(olderThanHours = 24): number {
+  async cleanupOldJobs(olderThanHours = 24): Promise<number> {
     const cutoff = Date.now() - olderThanHours * 60 * 60 * 1000;
     let count = 0;
     for (const job of [...this.jobs.values()]) {
@@ -272,14 +321,14 @@ export class PgVideoJobStore implements VideoJobStore {
         job.completed_at < cutoff
       ) {
         this.jobs.delete(job.id);
-        this.persistDelete(job.id);
         count++;
       }
     }
+    this.persistRetention();
     return count;
   }
 
-  retryFailedJob(jobId: string): boolean {
+  async retryFailedJob(jobId: string): Promise<boolean> {
     const job = this.jobs.get(jobId);
     if (!job || job.status !== "error" || job.retry_count >= job.max_retries) {
       return false;
@@ -293,7 +342,7 @@ export class PgVideoJobStore implements VideoJobStore {
     return true;
   }
 
-  cancelJob(jobId: string): boolean {
+  async cancelJob(jobId: string): Promise<boolean> {
     const job = this.jobs.get(jobId);
     if (!job || job.status !== "pending") {
       return false;
@@ -304,7 +353,7 @@ export class PgVideoJobStore implements VideoJobStore {
     return true;
   }
 
-  deleteJob(jobId: string): boolean {
+  async deleteJob(jobId: string): Promise<boolean> {
     if (!this.jobs.has(jobId)) {
       return false;
     }
@@ -313,7 +362,7 @@ export class PgVideoJobStore implements VideoJobStore {
     return true;
   }
 
-  resetOrphanedProcessingJobs(): number {
+  async resetOrphanedProcessingJobs(): Promise<number> {
     let count = 0;
     for (const job of this.jobs.values()) {
       if (job.status === "processing") {
@@ -326,15 +375,21 @@ export class PgVideoJobStore implements VideoJobStore {
     return count;
   }
 
-  deleteJobsByFilePath(filePath: string): number {
+  async deleteJobsByFilePath(filePath: string): Promise<number> {
     let count = 0;
     for (const job of [...this.jobs.values()]) {
       if (job.file_path === filePath) {
         this.jobs.delete(job.id);
-        this.persistDelete(job.id);
         count++;
       }
     }
+    // Every row of the file, including those the Map no longer holds.
+    this.db
+      .delete(videoJob)
+      .where(eq(videoJob.filePath, filePath))
+      .catch((error: unknown) => {
+        console.error("%s", `Failed to delete persisted video jobs of ${filePath}`, error);
+      });
     return count;
   }
 }

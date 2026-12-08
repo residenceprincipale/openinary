@@ -7,7 +7,9 @@ import { Check } from "lucide-react";
 import { ComparisonTable, Value, Who, type FeatureCategory } from "./comparison-table";
 import { compareCopy } from "./copy";
 import { FaqBlock, FinalCta, PageHero, SiteShell } from "@/components/site/shell";
-import { Container, DOCS_URL, H2, Lede } from "@/components/site/ui";
+import { Container, H2, Lede } from "@/components/site/ui";
+import { DOCS_URL } from "@openinary/site";
+import { withPlanFigures } from "@/lib/pricing";
 
 type Params = { slug: string };
 type Slug = keyof typeof competitorsData.competitors;
@@ -73,7 +75,10 @@ export default async function ComparePage({ params }: { params: Promise<Params> 
   if (!competitor || !copy) notFound();
 
   const others = Object.values(competitorsData.competitors).filter((c) => c.slug !== slug);
-  const features: FeatureCategory[] = competitorsData.features;
+  const features: FeatureCategory[] = competitorsData.features.map((c) => ({
+    ...c,
+    items: c.items.map((i) => (typeof i.openinary === "string" ? { ...i, openinary: withPlanFigures(i.openinary) } : i)),
+  }));
   const glanceRows = features
     .flatMap((c) => c.items)
     .filter((i) => glance.includes(i.name))
@@ -88,7 +93,7 @@ export default async function ComparePage({ params }: { params: Promise<Params> 
             <br /> {copy.question}
           </>
         }
-        lede={`${competitor.name} and Openinary both serve media from URLs. Here is where they differ, what each costs, and when to pick the other one.`}
+        lede={`Where they differ, what each costs, and when to pick ${competitor.name} instead.`}
         location={`compare_${slug}_hero`}
         secondary={
           slug === "cloudinary"
@@ -115,7 +120,7 @@ export default async function ComparePage({ params }: { params: Promise<Params> 
         </div>
       </Container>
 
-      <Container className="pt-20 md:pt-28">
+      <Container className="pt-[120px]">
         <H2 className="mb-10">Feature by feature.</H2>
         <ComparisonTable features={features} competitorSlug={slug} competitorName={competitor.name} />
         <p className="mt-2 max-w-[640px] text-[13px] leading-5 text-ink-10">
@@ -150,8 +155,7 @@ export default async function ComparePage({ params }: { params: Promise<Params> 
       </Container>
 
       <FaqBlock
-        title="Questions, answered plainly."
-        intro="Something else to weigh up? Ask on GitHub and you will hear from the people who build it."
+        title="Questions."
         faqs={copy.faqs}
       />
 

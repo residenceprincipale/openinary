@@ -1,19 +1,19 @@
+import type { JobStatus } from "@openinary/core/eta";
 import { bigint, integer, pgTable, text } from "drizzle-orm/pg-core";
 
 /**
- * Durable mirror of the video transformation job queue. @openinary/core's
- * VideoJobQueue/VideoWorker call every VideoJobStore method synchronously
- * (no `await`), so this table is never queried directly on the request
- * path - PgVideoJobStore (see container/video-job-store.ts) keeps an in-memory
- * Map as the source of truth and mirrors every mutation here in the
- * background, purely so jobs survive a server restart/redeploy.
+ * Durable mirror of the video transformation job queue. The container never
+ * queries this table on its request path - PgVideoJobStore (see
+ * container/video-job-store.ts) keeps an in-memory Map as the source of truth
+ * and mirrors every mutation here in the background, so jobs survive a server
+ * restart/redeploy (and the Worker can read them without waking it).
  */
 export const videoJob = pgTable("video_job", {
   id: text("id").primaryKey(),
   filePath: text("file_path").notNull(),
   paramsJson: text("params_json").notNull(),
   cachePath: text("cache_path").notNull(),
-  status: text("status").notNull(),
+  status: text("status").$type<JobStatus>().notNull(),
   priority: integer("priority").notNull().default(2),
   progress: integer("progress").notNull().default(0),
   error: text("error"),

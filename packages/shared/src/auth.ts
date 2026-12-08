@@ -1,40 +1,33 @@
-import { betterAuth } from "better-auth";
+import { betterAuth, getCurrentAdapter } from "better-auth";
 import { APIError, createAuthMiddleware, getSessionFromCtx } from "better-auth/api";
 import { admin } from "better-auth/plugins/admin";
 import { genericOAuth } from "better-auth/plugins/generic-oauth";
 import { apiKey } from "@better-auth/api-key";
 import crypto from "crypto";
-import fs from "fs";
-import path from "path";
-import { fileURLToPath } from "url";
-import { parseEnv } from "util";
 import { accessControl, roles } from "./access-control";
 import {
   type AuthPolicy,
   domainClaimMatches,
+  envPrefix,
   isEmailDomainAllowed,
   mayAccess,
   type ProviderConfig,
   readAuthPolicy,
   roleForNewUser,
 } from "./auth-config";
-import { claimSetup, type Db, getDb, getUserAccess, hasAdmin, kvInit, resolveDbPath } from "./db";
-import { allowedOrigins, isPlaceholderSecret } from "./env";
-import { can, isRole } from "./permissions";
-
-const BUILD_TIME_SECRET = "build-time-secret-will-be-replaced";
-
-const rootEnvPath = path.resolve(
-  path.dirname(fileURLToPath(import.meta.url)),
-  "../../../.env",
-);
-
-/** BETTER_AUTH_SECRET from the environment, else from the repo root .env (dev). */
-function resolveSecret(): string | undefined {
-  if (process.env.BETTER_AUTH_SECRET) return process.env.BETTER_AUTH_SECRET;
-  if (!fs.existsSync(rootEnvPath)) return undefined;
-  return parseEnv(fs.readFileSync(rootEnvPath, "utf-8")).BETTER_AUTH_SECRET?.trim() || undefined;
-}
+import {
+  betterAuthDatabase,
+  claimSetup,
+  type Database,
+  getDatabase,
+  kvInit,
+  type UserAccess,
+  type UserAccessRow,
+  userAccessFrom,
+} from "./db";
+import { allowedOrigins, BUILD_TIME_SECRET, isPlaceholderSecret, resolveSecret } from "./env";
+import { acceptInvitationsFor, pendingInvitationFor } from "./invitations";
+import { AUTH_ERROR, can, isRole, ownerIdOf } from "./permissions";
 
 export function requireSecret(): string {
   const secret = resolveSecret();
@@ -65,15 +58,24 @@ export function requireSecret(): string {
  * Refuses a secret that differs from the one the database was first used
  * with: every existing session would silently stop working.
  */
-function assertSameSecret(db: Db, secret: string): void {
+async function assertSameSecret(db: Database, secret: string): Promise<void> {
   const hash = crypto.createHash("sha256").update(secret).digest("hex");
-  if (kvInit(db, "secret_hash", hash) !== hash) {
+  if ((await kvInit(db, "secret_hash", hash)) !== hash) {
     throw new Error(
       "BETTER_AUTH_SECRET mismatch: the secret has changed since the database was created.\n" +
         "All existing sessions will be invalid. If this is intentional, delete the app_state row with key='secret_hash' and restart.",
     );
   }
 }
+
+const OWNER_GUARDED = new Set([
+  "/admin/set-role",
+  "/admin/update-user",
+  "/admin/ban-user",
+  "/admin/remove-user",
+  "/admin/set-user-password",
+  "/admin/revoke-user-sessions",
+]);
 
 const forbidden = (message: string, code: string) =>
   APIError.from("FORBIDDEN", { message, code });
@@ -165,14 +167,20 @@ export function pictureFromIdToken(idToken: unknown): string | undefined {
  * touches name or email (which `updateUserInfoOnLink` would), and never fails
  * the sign-in.
  */
-function fillEmptyImage(db: Db, account: { providerId?: unknown; userId?: unknown; idToken?: unknown }): void {
+async function fillEmptyImage(
+  db: Database,
+  account: { providerId?: unknown; userId?: unknown; idToken?: unknown },
+): Promise<void> {
   try {
     if (account.providerId === "credential" || typeof account.userId !== "string") return;
     const picture = pictureFromIdToken(account.idToken);
     if (!picture) return;
-    db.prepare(
-      "UPDATE user SET image = ?, updatedAt = ? WHERE id = ? AND (image IS NULL OR TRIM(image) = '')",
-    ).run(picture, new Date().toISOString(), account.userId);
+    await db
+      .updateTable("user")
+      .set({ image: picture, updatedAt: new Date().toISOString() })
+      .where("id", "=", account.userId)
+      .where((eb) => eb.or([eb("image", "is", null), eb(eb.fn("trim", ["image"]), "=", "")]))
+      .execute();
   } catch (error) {
     console.warn(
       "Could not copy the SSO avatar to the user:",
@@ -181,13 +189,42 @@ function fillEmptyImage(db: Db, account: { providerId?: unknown; userId?: unknow
   }
 }
 
-export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuthPolicy()) {
+/**
+ * Better Auth for this database. Synchronous: Better Auth connects lazily.
+ * `db` is any open {@link Database}; Better Auth gets what its dialect needs
+ * (see betterAuthDatabase in db/index.ts).
+ */
+export function createAuth(db: Database, secret: string, policy: AuthPolicy = readAuthPolicy()) {
   const publicAuthUrl = process.env.BETTER_AUTH_URL;
   const baseURL =
     process.env.BETTER_AUTH_INTERNAL_URL || publicAuthUrl || "http://localhost:3000";
 
-  return betterAuth({
-    database: db,
+  // The database hooks below run inside Better Auth's transactions (sign-up,
+  // account linking). They read through Better Auth's adapter for the
+  // current transaction, and must never query `db` directly: Better Auth
+  // shares our Kysely instance, so on SQLite (one connection, one mutex) a
+  // query on `db` would wait for the very transaction it runs in, and on
+  // Postgres it would wait for a second pool connection while its
+  // transaction holds the first (a full pool would deadlock). After-hooks
+  // run once the transaction has committed, so they may use `db`.
+  // Outside a transaction it's Better Auth's main adapter.
+  type Adapter = Parameters<typeof getCurrentAdapter>[0];
+  let authContext: (() => Promise<{ adapter: unknown }>) | undefined;
+  const adapter = async () => {
+    if (!authContext) throw new Error("Better Auth is not initialised yet");
+    return getCurrentAdapter((await authContext()).adapter as Adapter);
+  };
+  const isFirstUser = async () => (await (await adapter()).count({ model: "user" })) === 0;
+  const accessOf = async (userId: string): Promise<UserAccess | undefined> => {
+    const row = await (await adapter()).findOne<UserAccessRow>({
+      model: "user",
+      where: [{ field: "id", value: userId }],
+    });
+    return row ? userAccessFrom(row) : undefined;
+  };
+
+  const auth = betterAuth({
+    database: betterAuthDatabase(db),
     // Kept on even when AUTH_PASSWORD_LOGIN=false: /setup and OPENINARY_ADMIN_*
     // create the first account through it server-side. The hook below closes
     // the HTTP routes instead.
@@ -210,7 +247,7 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
           if (!policy.passwordLogin) {
             throw forbidden(
               "Password sign-in is turned off on this instance. Use single sign-on.",
-              "PASSWORD_LOGIN_DISABLED",
+              AUTH_ERROR.PASSWORD_LOGIN_DISABLED,
             );
           }
         }
@@ -218,25 +255,25 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
         // Nobody signs up with a password once setup is done: new people come
         // in through SSO, or an admin adds them. The claim is atomic, so
         // sign-ups racing on a fresh instance can't all get through.
-        if (ctx.path === "/sign-up/email" && !claimSetup(db)) {
+        if (ctx.path === "/sign-up/email" && !(await claimSetup(db))) {
           throw forbidden(
             "Setup is already completed. Ask an admin to add you, or sign in with single sign-on.",
-            "SIGN_UP_CLOSED",
+            AUTH_ERROR.SIGN_UP_CLOSED,
           );
         }
 
         if (ctx.path === "/api-key/create" || ctx.path === "/api-key/update") {
           const session = await getSessionFromCtx(ctx);
-          const role = session && getUserAccess(session.user.id, db)?.role;
+          const role = session && (await accessOf(session.user.id))?.role;
           if (session && !can(role, "apiKeys:manage")) {
-            throw forbidden("Your role can't manage API keys.", "FORBIDDEN_ROLE");
+            throw forbidden("Your role can't manage API keys.", AUTH_ERROR.FORBIDDEN_ROLE);
           }
         }
 
         // The dashboard has no use for it, and it would let an admin act as
         // someone else without leaving their own name on the actions.
         if (ctx.path === "/admin/impersonate-user") {
-          throw forbidden("Impersonation is turned off on this instance.", "IMPERSONATION_DISABLED");
+          throw forbidden("Impersonation is turned off on this instance.", AUTH_ERROR.IMPERSONATION_DISABLED);
         }
 
         // A role is exactly one of ours: the plugin also takes a list, which
@@ -263,7 +300,23 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
             (!!body?.data && ("role" in body.data || "banned" in body.data));
           const session = touchesAccess ? await getSessionFromCtx(ctx) : null;
           if (session && body?.userId === session.user.id) {
-            throw forbidden("You can't change your own role.", "CANNOT_CHANGE_OWN_ROLE");
+            throw forbidden("You can't change your own role.", AUTH_ERROR.CANNOT_CHANGE_OWN_ROLE);
+          }
+        }
+
+        // The owner (the oldest admin, permissions.ts ownerIdOf) answers only
+        // to themselves: other admins can't demote, suspend, remove or set a
+        // password for them.
+        if (OWNER_GUARDED.has(ctx.path) && typeof body?.userId === "string") {
+          const session = await getSessionFromCtx(ctx);
+          if (session && session.user.id !== body.userId) {
+            const admins = await (await adapter()).findMany<{ id: string; role?: string; createdAt: Date }>({
+              model: "user",
+              where: [{ field: "role", value: "admin" }],
+            });
+            if (ownerIdOf(admins) === body.userId) {
+              throw forbidden("Only the owner can change the owner's account.", AUTH_ERROR.OWNER_PROTECTED);
+            }
           }
         }
       }),
@@ -273,7 +326,7 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
         create: {
           before: async (user, ctx) => {
             const email = String(user.email ?? "");
-            const isFirst = !hasAdmin(db);
+            const isFirst = await isFirstUser();
             // Anything but a known password route counts as SSO, a route we
             // can't see included: that side never vouches for an address.
             const viaSso = !PASSWORD_CREATE_PATHS.has(ctx?.path ?? "");
@@ -290,24 +343,33 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
             // could otherwise become admin with an account from any domain.
             const exempt = (isFirst && !viaSso) || adminEmail;
             if (!exempt && !isEmailDomainAllowed(policy, email)) {
-              throw forbidden("Your email domain isn't allowed on this instance.", "DOMAIN_NOT_ALLOWED");
+              throw forbidden("Your email domain isn't allowed on this instance.", AUTH_ERROR.DOMAIN_NOT_ALLOWED);
             }
             // With an allowlist, an SSO address only counts once the provider
             // vouches for it (or, for Google, names the Workspace in `hd`).
             if (viaSso && policy.allowedDomains.length > 0 && !user.emailVerified) {
               throw forbidden(
                 "Your identity provider didn't confirm this email address belongs to an allowed organisation.",
-                "EMAIL_NOT_VERIFIED",
+                AUTH_ERROR.EMAIL_NOT_VERIFIED,
               );
             }
-            // The first_user_is_admin trigger is what guarantees one admin when
-            // two sign-ups race; setting it here too makes the created user
-            // Better Auth returns (and the first session) say admin already.
+            // The first account is admin. On SQLite this hook decides it: its
+            // count runs inside Better Auth's transaction, and SQLite runs one
+            // write transaction at a time (one connection, one mutex), so
+            // exactly one sign-up ever sees no users; the first_user_is_admin
+            // trigger agrees. On Postgres two sign-ups in overlapping
+            // transactions both count 0 under READ COMMITTED, and the trigger
+            // only ever promotes, so admin here would make both admins. There
+            // the hook leaves the first account's role as any other's and the
+            // trigger, serialized by an advisory lock, promotes exactly one.
+            // The user Better Auth returns from that sign-up then shows the
+            // pre-promotion role; nothing reads it (sessions read the role
+            // from the database on every request, cookieCache is off).
             // An admin who picks a role in /admin/create-user (the plugin has
             // already checked they may set roles) gets that one.
             const body = ctx?.path === "/admin/create-user" ? ctx.body : undefined;
             const chosen = body?.role !== undefined || body?.data?.role !== undefined;
-            const role = isFirst
+            const role = isFirst && db.dialect === "sqlite"
               ? "admin"
               : chosen && typeof user.role === "string"
                 ? user.role
@@ -323,6 +385,32 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
               !viaSso && (!ctx?.request || ctx.path === "/admin/create-user" || isFirst);
             return { data: { ...user, role, ...(vouched && { emailVerified: true }) } };
           },
+          // The Home's activity feed: "Ines joined". Best effort.
+          after: async (user, ctx) => {
+            // An invited address that signed in with SSO takes its
+            // invitation's role (the accept route's own account has already
+            // claimed it, and an admin's pick stands). Here, after the
+            // commit, since the hooks above may not query `db`.
+            const email = String(user.email ?? "");
+            const invited =
+              ctx?.path === "/admin/create-user" ? undefined : await pendingInvitationFor(db, email).catch(() => undefined);
+            if (invited && isRole(invited.role)) {
+              await db.updateTable("user").set({ role: invited.role }).where("id", "=", user.id).execute();
+            }
+            await acceptInvitationsFor(db, email).catch(() => undefined);
+            await db
+              .insertInto("workspace_events")
+              .values({
+                t: Date.now(),
+                actor_id: user.id,
+                actor_name: String(user.name || user.email).slice(0, 120),
+                actor_kind: "user",
+                action: "member.join",
+                target: "",
+              })
+              .execute()
+              .catch(() => undefined);
+          },
         },
       },
       account: {
@@ -332,10 +420,10 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
           // shouldn't leave a link that works once they're allowed back.
           before: async (account) => {
             if (account.providerId === "credential") return;
-            const access = getUserAccess(account.userId, db);
-            if (access?.banned) throw forbidden(BANNED_MESSAGE, "BANNED_USER");
+            const access = await accessOf(account.userId);
+            if (access?.banned) throw forbidden(BANNED_MESSAGE, AUTH_ERROR.BANNED_USER);
             if (access && !mayAccess(policy, access)) {
-              throw forbidden("Your account doesn't have access to this instance.", "ACCESS_REVOKED");
+              throw forbidden("Your account doesn't have access to this instance.", AUTH_ERROR.ACCESS_REVOKED);
             }
           },
           // A new link (or a new SSO user, who already has the picture).
@@ -352,9 +440,9 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
           // Every sign-in, every method: an account outside the allowlist
           // (added before it, or the list changed since) no longer gets in.
           before: async (session) => {
-            const access = getUserAccess(session.userId, db);
+            const access = await accessOf(session.userId);
             if (access && !mayAccess(policy, access)) {
-              throw forbidden("Your account doesn't have access to this instance.", "ACCESS_REVOKED");
+              throw forbidden("Your account doesn't have access to this instance.", AUTH_ERROR.ACCESS_REVOKED);
             }
           },
         },
@@ -399,9 +487,13 @@ export function createAuth(db: Db, secret: string, policy: AuthPolicy = readAuth
         permissions: { defaultPermissions: { api: ["read", "write"] } },
         keyExpiration: { maxExpiresIn: 3650 },
         rateLimit: { enabled: true, timeWindow: 60000, maxRequests: 100 },
+        // Where a key's bucket limit lives ({ bucketId }), as on Cloud.
+        enableMetadata: true,
       }),
     ],
   });
+  authContext = () => auth.$context;
+  return auth;
 }
 
 export type Auth = ReturnType<typeof createAuth>;
@@ -417,6 +509,16 @@ export function openSignUpProviders(policy: AuthPolicy): ProviderConfig[] {
   return policy.allowedDomains.length > 0 ? [] : policy.providers.filter((p) => p.allowSignUp);
 }
 
+/** One warning per provider open to anyone, naming the variables that close it. */
+export function openSignUpWarnings(policy: AuthPolicy): string[] {
+  return openSignUpProviders(policy).map(
+    (p) =>
+      `WARNING: anyone who can sign in to ${p.name} gets an account here as "${policy.defaultRole}", ` +
+      "with read access to the whole library at least. Set AUTH_ALLOWED_EMAIL_DOMAINS, " +
+      `or ${envPrefix(p.id)}ALLOW_SIGNUP=false and add people in Settings > Users.`,
+  );
+}
+
 let sharedPolicy: AuthPolicy | undefined;
 
 /** The instance's sign-in policy from AUTH_*, read once. Throws on a bad config. */
@@ -424,17 +526,29 @@ export function getAuthPolicy(): AuthPolicy {
   return (sharedPolicy ??= readAuthPolicy());
 }
 
-let shared: Auth | undefined;
+let shared: Promise<Auth> | undefined;
 
-/** The process-wide Better Auth instance, built on first use. */
-export function getAuth(): Auth {
-  if (shared) return shared;
+/**
+ * The process-wide Better Auth instance on the process-wide database, built
+ * on first use. Async because opening the database is: callers write
+ * `(await getAuth()).handler(request)` or `const auth = await getAuth()`.
+ * Concurrent first calls share one build; a failed build (bad secret, the
+ * database unreachable) is retried by the next call.
+ */
+export function getAuth(): Promise<Auth> {
+  shared ??= buildAuth().catch((error: unknown) => {
+    shared = undefined;
+    throw error;
+  });
+  return shared;
+}
+
+async function buildAuth(): Promise<Auth> {
   const secret = requireSecret();
-  const db = getDb();
-  assertSameSecret(db, secret);
+  const db = await getDatabase();
+  await assertSameSecret(db, secret);
   const policy = getAuthPolicy();
-  shared = createAuth(db, secret, policy);
-
+  const auth = createAuth(db, secret, policy);
   console.log("Better Auth configuration:");
   console.log(
     `  - Sign-in: ${[
@@ -449,18 +563,12 @@ export function getAuth(): Auth {
   console.log(`  - Public URL: ${process.env.BETTER_AUTH_URL || "(not set)"}`);
   console.log(`  - Internal URL: ${process.env.BETTER_AUTH_INTERNAL_URL || "(not set)"}`);
   console.log(`  - Trusted origins: ${allowedOrigins().join(", ")}`);
-  console.log(`  - Database: ${resolveDbPath()}`);
-  for (const p of openSignUpProviders(policy)) {
-    console.warn(
-      `WARNING: anyone who can sign in to ${p.name} gets an account here as "${policy.defaultRole}", ` +
-        "with read access to the whole library at least. Set AUTH_ALLOWED_EMAIL_DOMAINS, " +
-        `or AUTH_${p.id.toUpperCase()}_ALLOW_SIGNUP=false and add people in Settings > Users.`,
-    );
-  }
+  console.log(`  - Database: ${db.dialect} ${db.location}`);
+  for (const warning of openSignUpWarnings(policy)) console.warn(warning);
   if (process.env.NODE_ENV === "production" && !process.env.BETTER_AUTH_URL) {
     console.warn(
       "WARNING: BETTER_AUTH_URL is not set in production. Set it to your app's URL or sign-in and CORS may fail.",
     );
   }
-  return shared;
+  return auth;
 }

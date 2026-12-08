@@ -98,8 +98,6 @@ export async function findSource(
 export async function processImage(
   originalPath: string,
   params: CombindedTransformParams,
-  userAgent: string | undefined,
-  acceptHeader: string | undefined,
   compression: Compression,
   tempDir: string,
 ): Promise<{ buffer: Buffer; contentType: string; optimizationResult?: any }> {
@@ -114,8 +112,6 @@ export async function processImage(
     const optimizationResult = await compression.optimizeForDelivery(
       tempOptimPath,
       params as ImageTransformParams,
-      userAgent,
-      acceptHeader,
     );
     return {
       buffer: optimizationResult.buffer,

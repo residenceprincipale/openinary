@@ -1,6 +1,6 @@
 import path from "path";
 import { derivativeCachePath, deleteCachedFiles } from "../utils/cache";
-import { deliveryTarget } from "../url/grammar";
+import { transformParams } from "../url/grammar";
 import type { CloudStorage } from "../utils/storage/index";
 import { determineOptimalFormatForCache } from "../url/negotiate";
 import { Compression } from "../utils/image/compression";
@@ -17,7 +17,7 @@ import {
 } from "./transform-steps";
 import { stageSource, type StagedSource } from "../utils/stage-source";
 import { TRANSFORMATION_PRIORITY } from "../utils/video/config";
-import { processingBody, processingHeaders } from "../eta";
+import { processingBody, processingHeaders, videoFailedResponse, videoFailureRetryIn } from "../eta";
 import {
   contentTypeForFormat,
   determineOutputFormat,
@@ -28,7 +28,7 @@ import {
 import { transformAudio } from "../utils/audio/index";
 import type { CombindedTransformParams, TransformDefaults } from "../types";
 import { NotFoundError, ValidationError } from "../utils/errors";
-import { derivativeEtag, sniffImageContentType } from "../utils/delivery-headers";
+import { derivativeEtag, parseByteRange, sniffImageContentType } from "../utils/delivery-headers";
 
 // libvips' wording for camera JPEGs browsers decode but libjpeg refuses.
 const isRecoverableJpegError = (error: unknown, ext: string | undefined) => {
@@ -40,8 +40,9 @@ const isRecoverableJpegError = (error: unknown, ext: string | undefined) => {
 const IMMUTABLE = "public, max-age=31536000, must-revalidate";
 
 export interface TransformRequest {
-  /** "/t/{transform}/{file}" */
-  path: string;
+  /** The transform segment ("w_300,c_fill"), "" for the untouched original. */
+  transform: string;
+  filePath: string;
   userAgent: string;
   acceptHeader?: string;
   /**
@@ -50,6 +51,8 @@ export interface TransformRequest {
    * both sides, stays this instance's own.
    */
   sourceUrl?: string;
+  /** The request's Range header, honoured on the untouched original only. */
+  range?: string;
   /**
    * The caller renders the result (browser video/link). While a transcode is
    * queued, serve the original with X-Video-Status instead of 202 JSON.
@@ -59,15 +62,17 @@ export interface TransformRequest {
 
 /**
  * How a delivery was served, for anyone measuring it (the self-hosted API's
- * OpenTelemetry export reads it). Unset on errors.
+ * OpenTelemetry export reads it).
  * - original: the stored file, untouched
  * - cache: a derivative rendered earlier
  * - transformed: rendered during this request
  * - queued: a video transcode handed to the job queue (202)
+ * - failed: a video transcode that failed for good, cooling down (422)
  */
-export type TransformOutcome = "original" | "cache" | "transformed" | "queued";
+export type TransformOutcome = "original" | "cache" | "transformed" | "queued" | "failed";
 
-export interface TransformResult {
+export interface TransformMedia {
+  kind: "media";
   buffer?: Buffer;
   /** Set instead of buffer for large payloads served without buffering */
   stream?: ReadableStream<Uint8Array>;
@@ -75,23 +80,30 @@ export interface TransformResult {
   headers: Record<string, string>;
   /** 200 when unset */
   status?: number;
-  outcome?: TransformOutcome;
+  outcome: TransformOutcome;
 }
 
-const textResult = (status: number, message: string, headers: Record<string, string>): TransformResult => ({
-  buffer: Buffer.from(message),
-  contentType: "text/plain",
-  status,
-  headers,
-});
+/** 400 for a ValidationError, 404 for a NotFoundError, 500 for anything else. */
+export interface TransformFailure {
+  kind: "error";
+  status: 400 | 404 | 500;
+  message: string;
+}
+
+export type TransformResult = TransformMedia | TransformFailure;
 
 export class TransformService {
   private compression: Compression;
 
+  /**
+   * `urlPrefix` is where the app mounts this instance's routes ("" or
+   * "/b/{id}"), so the statusUrl of a 202 names the same bucket.
+   */
   constructor(
     private storage: CloudStorage | null,
     private queue: VideoJobQueue,
     private paths: EnginePaths,
+    private urlPrefix = "",
     private defaults?: TransformDefaults | (() => TransformDefaults),
   ) {
     this.compression = new Compression(defaults);
@@ -103,12 +115,10 @@ export class TransformService {
   }
 
   async transform(request: TransformRequest): Promise<TransformResult> {
-    const { path: pathname, userAgent, acceptHeader, sourceUrl } = request;
+    const { transform, filePath, userAgent, acceptHeader, sourceUrl, range } = request;
 
     try {
-      const { transform, filePath, params, defaultImage } = deliveryTarget(
-        pathname.split("/").slice(2).join("/"),
-      );
+      const { params, defaultImage } = transformParams(transform);
       const ext = filePath.split(".").pop()?.toLowerCase();
 
       const effectiveParams = this.effectiveParams(ext, params, userAgent, acceptHeader);
@@ -118,7 +128,7 @@ export class TransformService {
       if (missing) {
         await this.forgetDerivatives(filePath);
         if (defaultImage && defaultImage !== filePath && transform && !sourceUrl) {
-          return await this.transformDefaultImage(request, transform, defaultImage);
+          return await this.transformDefaultImage(request, defaultImage);
         }
         throw new NotFoundError(missing);
       }
@@ -128,7 +138,7 @@ export class TransformService {
       // point, so they keep optimizing; transcoding only happens when the URL
       // asks for it, either with explicit parameters or with q_auto.
       if (Object.keys(effectiveParams).length === 0) {
-        return { ...(await this.streamOriginal(filePath, ext ?? "", sourceUrl)), outcome: "original" };
+        return await this.streamOriginal(filePath, ext ?? "", sourceUrl, range);
       }
 
       const cached =
@@ -136,10 +146,10 @@ export class TransformService {
         (await checkLocalCache(cachePath));
       const result = cached
         ? this.cachedResult(cached, effectiveParams, ext)
-        : await this.processFile(pathname, filePath, ext, effectiveParams, cachePath, request);
+        : await this.processFile(ext, effectiveParams, cachePath, request);
       // The format was picked from this client's Accept: shared caches in front
       // must not hand it to a client that cannot decode it.
-      if (effectiveParams.format !== params.format) {
+      if (result.kind === "media" && effectiveParams.format !== params.format) {
         result.headers = { ...result.headers, Vary: "Accept" };
       }
       return result;
@@ -157,17 +167,14 @@ export class TransformService {
    */
   private async transformDefaultImage(
     request: TransformRequest,
-    segment: string,
     defaultImage: string,
   ): Promise<TransformResult> {
-    const rest = segment
+    const transform = request.transform
       .split(",")
       .filter((part) => part && !part.startsWith("d_"))
       .join(",");
-    const path = rest ? `/t/${rest}/${defaultImage}` : `/t/${defaultImage}`;
-    const result = await this.transform({ ...request, path });
-    const served = !result.status || result.status === 200;
-    if (served && result.contentType !== "text/plain") {
+    const result = await this.transform({ ...request, transform, filePath: defaultImage });
+    if (result.kind === "media" && (!result.status || result.status === 200)) {
       result.headers = {
         ...result.headers,
         "Cache-Control": "private, max-age=60",
@@ -205,7 +212,7 @@ export class TransformService {
     buffer: Buffer,
     effectiveParams: CombindedTransformParams,
     ext: string | undefined,
-  ): TransformResult {
+  ): TransformMedia {
     const headers: Record<string, string> = {
       "Cache-Control": IMMUTABLE,
       ETag: derivativeEtag(buffer),
@@ -225,17 +232,16 @@ export class TransformService {
         ? contentTypeForFormat(determineOutputFormat(ext, effectiveParams.format).format)
         : (sniffImageContentType(buffer) ?? "");
 
-    return { buffer, contentType, headers, outcome: "cache" };
+    return { kind: "media", buffer, contentType, headers, outcome: "cache" };
   }
 
   private async processFile(
-    requestPath: string,
-    filePath: string,
     ext: string | undefined,
     effectiveParams: CombindedTransformParams,
     cachePath: string,
-    { userAgent, acceptHeader, sourceUrl, preferOriginal }: TransformRequest,
-  ): Promise<TransformResult> {
+    request: TransformRequest,
+  ): Promise<TransformMedia> {
+    const { filePath, sourceUrl } = request;
     const isImage = isTransformableImageExt(ext);
     const isAudio = isAudioExt(ext);
     const audioOutput = !!effectiveParams.format && isAudioExt(effectiveParams.format);
@@ -251,11 +257,9 @@ export class TransformService {
           effectiveParams.endOffset !== undefined));
     if (audioParams) {
       if (isImage) {
-        const message = "An image cannot be delivered as audio. Request an image format (f_webp, f_avif, ...).";
-        return textResult(400, message, {
-          "Content-Length": Buffer.byteLength(message).toString(),
-          "Cache-Control": "no-store",
-        });
+        throw new ValidationError(
+          "An image cannot be delivered as audio. Request an image format (f_webp, f_avif, ...).",
+        );
       }
 
       let audioSource: StagedSource | undefined;
@@ -271,6 +275,7 @@ export class TransformService {
           result.contentType,
         );
         return {
+          kind: "media",
           buffer: result.buffer,
           contentType: result.contentType,
           headers: {
@@ -278,6 +283,7 @@ export class TransformService {
             "Cache-Control": IMMUTABLE,
             ETag: derivativeEtag(result.buffer),
           },
+          outcome: "transformed",
         };
       } finally {
         await audioSource?.cleanup();
@@ -290,10 +296,7 @@ export class TransformService {
     // expired. A remote source therefore covers images and video thumbnails,
     // not transcodes.
     if (isVideoExt(ext) && !effectiveParams.thumbnail) {
-      return await this.queueVideo(requestPath, filePath, effectiveParams, {
-        preferOriginal: preferOriginal ?? false,
-        sourceUrl,
-      });
+      return await this.queueVideo(request, effectiveParams);
     }
 
     // Reached only when effectiveParams is non-empty - the bare-URL case
@@ -302,11 +305,9 @@ export class TransformService {
     // before staging the source rather than serving the original, which would
     // hide a bug in whatever built this URL.
     if (!isImage && !isVideoExt(ext)) {
-      const message = `${ext ? `.${ext}` : "This file type"} can't be transformed. Request /t/${filePath} for the original.`;
-      return textResult(400, message, {
-        "Content-Length": Buffer.byteLength(message).toString(),
-        "Cache-Control": "no-store",
-      });
+      throw new ValidationError(
+        `${ext ? `.${ext}` : "This file type"} can't be transformed. Request /t/${filePath} for the original.`,
+      );
     }
 
     // Checked before the source is staged, so a bad l_ never downloads it.
@@ -328,6 +329,7 @@ export class TransformService {
           defaults: this.configuredDefaults(),
         });
         return {
+          kind: "media",
           buffer: result.buffer,
           contentType: result.contentType,
           headers: {
@@ -348,7 +350,7 @@ export class TransformService {
 
       let result: Awaited<ReturnType<typeof processImage>>;
       try {
-        result = await processImage(source.path, imageParams, userAgent, acceptHeader, this.compression, this.paths.temp);
+        result = await processImage(source.path, imageParams, this.compression, this.paths.temp);
       } catch (error) {
         // Do not make the uploaded original unreachable: serve it untouched,
         // without writing it into the transformed cache under a misleading key.
@@ -356,7 +358,6 @@ export class TransformService {
         const fallback = await this.streamOriginal(filePath, ext ?? "jpg", sourceUrl);
         fallback.headers["Cache-Control"] = "no-store";
         fallback.headers["X-Transform-Fallback"] = "original";
-        fallback.outcome = "original";
         logger.warn({ error: serializeError(error), filePath }, "JPEG transform failed; serving original");
         return fallback;
       }
@@ -375,7 +376,7 @@ export class TransformService {
         headers["X-Compression-Ratio"] = optimization.compressionRatio.toFixed(2);
         headers["X-Savings-Percent"] = optimization.savings.toFixed(1);
       }
-      return { buffer: result.buffer, contentType: result.contentType, headers, outcome: "transformed" };
+      return { kind: "media", buffer: result.buffer, contentType: result.contentType, headers, outcome: "transformed" };
     } finally {
       await source?.cleanup();
       await overlay?.cleanup();
@@ -383,19 +384,18 @@ export class TransformService {
   }
 
   private async queueVideo(
-    requestPath: string,
-    filePath: string,
+    { transform, filePath, sourceUrl, range, preferOriginal }: TransformRequest,
     params: CombindedTransformParams,
-    options: { preferOriginal: boolean; sourceUrl?: string },
-  ): Promise<TransformResult> {
-    let job = this.queue.getJobByPath(filePath, params);
+  ): Promise<TransformMedia> {
+    let job = await this.queue.getJobByPath(filePath, params);
 
     if (job?.status === "completed") {
       // Where the worker wrote it: jobs from older versions carry a path
       // derived differently from derivativeCachePath.
-      const local = await checkLocalCache(job.cachePath);
+      const local = await checkLocalCache(job.cache_path);
       if (local) {
         return {
+          kind: "media",
           buffer: local,
           contentType: contentTypeForFormat(
             determineOutputFormat(filePath.split(".").pop()?.toLowerCase(), params.format).format,
@@ -412,16 +412,37 @@ export class TransformService {
       // missed it; otherwise the output is gone and the job has to run again.
       if (!(this.storage && (await this.storage.exists(filePath, params)))) {
         logger.warn(
-          { jobId: job.id, filePath, cachePath: job.cachePath },
+          { jobId: job.id, filePath, cachePath: job.cache_path },
           "Job marked as completed but cache missing - resetting to pending",
         );
-        this.queue.resetJob(job.id);
+        await this.queue.resetJob(job.id);
         job = { ...job, status: "pending" };
       }
     }
 
+    const retryIn = videoFailureRetryIn(
+      job && {
+        status: job.status,
+        completedAt: job.completed_at,
+        retryCount: job.retry_count,
+        maxRetries: job.max_retries,
+      },
+      Date.now(),
+    );
+    if (retryIn !== null) {
+      const failed = videoFailedResponse(retryIn);
+      return {
+        kind: "media",
+        buffer: Buffer.from(JSON.stringify(failed.body)),
+        contentType: "application/json",
+        status: failed.status,
+        outcome: "failed",
+        headers: failed.headers,
+      };
+    }
+
     if (!job || job.status === "error" || job.status === "pending") {
-      this.queue.enqueueTransform(filePath, params, TRANSFORMATION_PRIORITY);
+      await this.queue.enqueueTransform(filePath, params, TRANSFORMATION_PRIORITY);
     }
 
     const estimate = await this.queue.estimate(filePath, params);
@@ -429,11 +450,12 @@ export class TransformService {
     // A browser asked for something to play: show the untouched original
     // rather than a JSON body. no-store keeps it out of every cache, and
     // X-Video-Status tells the dashboard a transcode is still running.
-    if (options.preferOriginal) {
+    if (preferOriginal) {
       const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
-      const original = await this.streamOriginal(filePath, ext, options.sourceUrl);
+      const original = await this.streamOriginal(filePath, ext, sourceUrl, range);
       return {
         ...original,
+        outcome: "queued",
         headers: {
           ...original.headers,
           "Cache-Control": "no-store",
@@ -447,13 +469,14 @@ export class TransformService {
     // has passed. Never do this for a browser: unprocessed bytes would be
     // cached under a transform URL whose crop/trim/watermark is not applied.
     return {
+      kind: "media",
       buffer: Buffer.from(
         JSON.stringify(
           processingBody(estimate, {
             message: "Video transformation is being processed",
             // Keeps the transformation segment: /video-status resolves the job
             // from the same path + params the transform URL carries
-            statusUrl: requestPath.replace(/^\/t\//, "/video-status/"),
+            statusUrl: `${this.urlPrefix}/video-status/${transform ? `${transform}/` : ""}${filePath}`,
           }),
         ),
       ),
@@ -477,29 +500,55 @@ export class TransformService {
     filePath: string,
     ext: string,
     sourceUrl?: string,
-  ): Promise<TransformResult> {
+    range?: string,
+  ): Promise<TransformMedia> {
     // encodeURIComponent keeps ETag ASCII-only: header values must be a
     // ByteString, and file names can hold NFD-decomposed accents (> 255).
     const headers: Record<string, string> = {
       "Cache-Control": IMMUTABLE,
       ETag: `"${encodeURIComponent(filePath)}-original"`,
+      // Players seek, and fragmented MP4s are only fully read, by asking for
+      // byte ranges: without them a video plays from the start only.
+      "Accept-Ranges": "bytes",
     };
     if (isVideoExt(ext)) headers["X-Video-Status"] = "original";
+    // A single range only, as parseByteRange answers anything else with the whole file.
+    const wantsRange = !!range && /^bytes=\d*-\d*$/.test(range.trim());
+    let status = 200;
+    const unsatisfiable = (size?: number): TransformMedia => ({
+      kind: "media",
+      buffer: Buffer.alloc(0),
+      contentType: contentTypeForFormat(ext),
+      headers: { ...headers, "Cache-Control": "no-store", ...(size !== undefined && { "Content-Range": `bytes */${size}` }) },
+      status: 416,
+      outcome: "original",
+    });
 
     try {
       let stream: ReadableStream<Uint8Array>;
       if (sourceUrl) {
-        const response = await fetch(sourceUrl);
+        const response = await fetch(sourceUrl, wantsRange ? { headers: { Range: range! } } : undefined);
+        if (response.status === 416) return unsatisfiable();
         if (!response.ok || !response.body) {
           throw new Error(`Source URL answered ${response.status}`);
         }
         const length = response.headers.get("content-length");
         if (length) headers["Content-Length"] = length;
+        const contentRange = response.headers.get("content-range");
+        if (response.status === 206 && contentRange) {
+          headers["Content-Range"] = contentRange;
+          status = 206;
+        }
         stream = response.body;
       } else if (this.storage) {
-        const original = await this.storage.downloadOriginalStream(filePath);
+        const original = await this.storage.downloadOriginalStream(filePath, wantsRange ? range : undefined);
+        if (original.unsatisfiable) return unsatisfiable();
         if (original.contentLength) {
           headers["Content-Length"] = original.contentLength.toString();
+        }
+        if (original.contentRange) {
+          headers["Content-Range"] = original.contentRange;
+          status = 206;
         }
         stream = original.stream;
       } else {
@@ -507,10 +556,17 @@ export class TransformService {
         const { stat } = await import("fs/promises");
         const { Readable } = await import("stream");
         const localPath = path.join(this.paths.public, filePath);
-        headers["Content-Length"] = (await stat(localPath)).size.toString();
-        stream = Readable.toWeb(createReadStream(localPath)) as ReadableStream<Uint8Array>;
+        const size = (await stat(localPath)).size;
+        const span = parseByteRange(range, size);
+        if (span === "unsatisfiable") return unsatisfiable(size);
+        if (span) {
+          headers["Content-Range"] = `bytes ${span.start}-${span.end}/${size}`;
+          status = 206;
+        }
+        headers["Content-Length"] = (span ? span.end - span.start + 1 : size).toString();
+        stream = Readable.toWeb(createReadStream(localPath, span ?? {})) as ReadableStream<Uint8Array>;
       }
-      return { stream, contentType: contentTypeForFormat(ext), headers };
+      return { kind: "media", stream, contentType: contentTypeForFormat(ext), headers, ...(status === 206 && { status }), outcome: "original" };
     } catch (error) {
       logger.error({ error: serializeError(error), filePath }, "Failed to serve original");
       throw new Error("Failed to load original");
@@ -527,26 +583,18 @@ export class TransformService {
     }
   }
 
-  private errorResult(error: unknown, request: TransformRequest): TransformResult {
+  private errorResult(error: unknown, { transform, filePath }: TransformRequest): TransformFailure {
     const message = error instanceof Error ? error.message : String(error);
+    const path = transform ? `${transform}/${filePath}` : filePath;
 
     // Bad transformation parameters are the client's mistake: 400 instead of
     // a 500 that would page us and invite retries.
     if (error instanceof ValidationError) {
-      logger.info({ error: message, path: request.path }, error.name);
-      return textResult(400, message, {
-        "Content-Length": Buffer.byteLength(message).toString(),
-        "Cache-Control": "no-store",
-      });
+      logger.info({ error: message, path }, error.name);
+      return { kind: "error", status: 400, message };
     }
-
-    if (!(error instanceof NotFoundError)) {
-      logger.error({ error: serializeError(error), path: request.path }, "Processing error");
-    }
-    return textResult(error instanceof NotFoundError ? 404 : 500, `Processing failed: ${message}`, {
-      "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
-      Pragma: "no-cache",
-      Expires: "0",
-    });
+    if (error instanceof NotFoundError) return { kind: "error", status: 404, message };
+    logger.error({ error: serializeError(error), path }, "Processing error");
+    return { kind: "error", status: 500, message };
   }
 }

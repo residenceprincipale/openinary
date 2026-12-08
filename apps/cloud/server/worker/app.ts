@@ -3,6 +3,7 @@
 // routes, backed by the R2 binding and Postgres. Only /b/* ever reaches the
 // container (see index.ts).
 
+import { onError, ORPCError, ValidationError } from "@orpc/server";
 import { RPCHandler } from "@orpc/server/fetch";
 import { Hono, type Next } from "hono";
 import { cors } from "hono/cors";
@@ -15,6 +16,8 @@ import {
 import { auth, bindSessionKv } from "./lib/auth.js";
 import type { Bindings } from "./bindings.js";
 import { appRouter } from "./rpc/index.js";
+import { accountRoutes } from "./routes/account.js";
+import { activityRoutes } from "./routes/activity.js";
 import { adminRoutes } from "./routes/admin.js";
 import { bucketRoutes } from "./routes/buckets.js";
 import { downloadRoutes } from "./routes/download.js";
@@ -25,9 +28,15 @@ import { videoRoutes } from "./routes/video.js";
 
 export const app = new Hono<AppEnv>();
 
-// A route that throws answers with the one 500 body the media routes share.
+// A route that throws and doesn't answer its own error gets this 500.
 app.onError((error, c) => {
-  console.error("%s", `${c.req.method} ${new URL(c.req.url).pathname} failed`, error);
+  // The stack, not just the message: Workers logs print an Error as its
+  // message alone, which left a cross-request promise failure untraceable.
+  console.error(
+    "%s",
+    `${c.req.method} ${new URL(c.req.url).pathname} failed`,
+    error instanceof Error ? (error.stack ?? error.message) : error,
+  );
   return c.json(
     {
       error: "Internal server error",
@@ -38,7 +47,7 @@ app.onError((error, c) => {
 });
 
 // First, so every route that reaches auth reads sessions from KV (see
-// secondaryStorage in lib/auth.ts). Same binding on every request of an
+// secondaryStorage in lib/auth-instance.ts). Same binding on every request of an
 // isolate, so the module-level slot it fills is never wrong.
 app.use(async (c, next) => {
   // `?.`: the route tests call app.request() with no env at all.
@@ -144,7 +153,56 @@ app.use("/admin/*", requireAdmin);
 
 app.on(["POST", "GET"], "/api/auth/*", (c) => auth.handler(c.req.raw));
 
-const orpcHandler = new RPCHandler(appRouter);
+// MCP: agents are not browsers on the dashboard's origin, and nothing here
+// rides on cookies (the bearer token is the whole credential), so any origin
+// may call these. WWW-Authenticate is exposed because it is how an MCP client
+// finds the OAuth server on its first, unauthenticated request.
+const mcpCors = cors({
+  origin: "*",
+  allowMethods: ["GET", "POST", "DELETE", "OPTIONS"],
+  allowHeaders: [
+    "Content-Type",
+    "Authorization",
+    "Mcp-Protocol-Version",
+    "Mcp-Session-Id",
+    "Last-Event-ID",
+  ],
+  exposeHeaders: ["WWW-Authenticate", "Mcp-Session-Id"],
+});
+app.use("/mcp", mcpCors);
+app.use("/.well-known/*", mcpCors);
+// OAuth discovery (authorization server and protected resource metadata):
+// served by the mcp() plugin in the auth instance, at the root paths the
+// specs fix rather than under /api/auth.
+app.get("/.well-known/*", (c) => auth.handler(c.req.raw));
+app.all("/mcp", async (c) => {
+  const { handleMcp } = await import("./mcp/server.js");
+  return handleMcp(c);
+});
+
+// oRPC answers a rejected input with "Input validation failed"; send the
+// schema's own message instead ("Invalid region", "Invalid folder"...), so
+// the dashboard can say which field is wrong.
+const orpcHandler = new RPCHandler(appRouter, {
+  clientInterceptors: [
+    onError((error) => {
+      if (
+        error instanceof ORPCError &&
+        error.code === "BAD_REQUEST" &&
+        error.cause instanceof ValidationError
+      ) {
+        const issue = error.cause.issues[0];
+        const field = issue?.path
+          ?.map((p) => String(typeof p === "object" ? p.key : p))
+          .join(".");
+        throw new ORPCError("BAD_REQUEST", {
+          message: issue ? (field ? `${field}: ${issue.message}` : issue.message) : error.message,
+          cause: error.cause,
+        });
+      }
+    }),
+  ],
+});
 app.use("/api/rpc/*", async (c, next) => {
   const headers = c.req.raw.headers;
   // Typed against Bindings without a cast: a binding that drifts from what
@@ -161,6 +219,8 @@ app.use("/api/rpc/*", async (c, next) => {
 app.get("/api", (c) => c.text("OK"));
 
 bucketRoutes(app);
+accountRoutes(app);
+activityRoutes(app);
 adminRoutes(app);
 storageRoutes(app);
 uploadRoutes(app);

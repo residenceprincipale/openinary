@@ -3,11 +3,13 @@ import { test } from "node:test";
 
 import {
   type Balance,
+  billedUsd,
+  creditBuys,
+  creditCostOf,
   FEATURES,
-  PLANS,
   formatGrant,
-  formatOverage,
-  usageCost,
+  formatPrice,
+  PLANS,
   usageRatio,
 } from "./index.ts";
 
@@ -16,6 +18,7 @@ const balance = (used: number, granted: number, unlimited = false): Balance => (
   granted,
   unlimited,
 });
+const close = (a: number, b: number) => Math.abs(a - b) < 1e-9;
 
 // usageRatio decides whether the dashboard sidebar shows a quiet button or the
 // full upsell.
@@ -40,38 +43,41 @@ test("usageRatio ignores unlimited, ungranted and unknown features", () => {
   assert.equal(usageRatio({ not_a_feature: balance(99, 100) }), 0);
 });
 
-test("usageRatio reads above 1 on an overage instead of clamping", () => {
-  assert.equal(usageRatio({ storage_mb: balance(150, 100) }), 1.5);
+// Railway's rule: the base price covers usage up to the credit, then usage
+// past it is billed on top. Never less than the base, never double-counted.
+test("billedUsd is the minimum until the credit runs out", () => {
+  assert.equal(billedUsd(0, null), 0);
+  assert.equal(billedUsd(5, { grantedUsd: 5, usedUsd: 0 }), 5);
+  assert.equal(billedUsd(5, { grantedUsd: 5, usedUsd: 4.99 }), 5);
+  assert.ok(close(billedUsd(5, { grantedUsd: 5, usedUsd: 7.8 }), 7.8));
 });
 
-test("usageCost bills only past the grant, at the quoted rate", () => {
-  assert.equal(usageCost({ image_transformations: balance(1000, 1000) }), 0);
-  assert.ok(
-    Math.abs(usageCost({ image_transformations: balance(2000, 1000) }) - 0.4) <
-      1e-9,
+// The credit_cost each feature gets in Autumn's usage_credits schema, one
+// credit being one cent. Asserted so AUTUMN.md and the catalog cannot drift.
+test("credit costs match the Autumn credit schema", () => {
+  const costs = Object.fromEntries(
+    FEATURES.map((feature) => [feature.id, creditCostOf(feature)]),
   );
+  assert.ok(close(costs.image_transformations, 0.04));
+  assert.ok(close(costs.video_processing_seconds, 1 / 60));
+  assert.ok(close(costs.cdn_requests, 0.0005));
+  // Per MB held for one day: 5 cents per GB per 30-day month.
+  assert.ok(close(costs.storage_mb, 5 / 1024 / 30));
 });
 
-// What the dashboard and marketing show today; a catalog edit that changes one
-// of these is a visible pricing change and should be deliberate.
-test("allowances and overage render as the plan tab shows them", () => {
-  const rendered = FEATURES.map((feature) => [
-    formatGrant(feature, "free"),
-    formatGrant(feature, "early_access"),
-    formatGrant(feature, "cloud"),
-    formatOverage(feature),
-  ]);
-  assert.deepEqual(rendered, [
-    ["1 GB", "2 GB", "100 GB", "$0.03 / extra GB"],
-    ["500 / mo", "1,000 / mo", "50,000 / mo", "$0.40 / 1,000"],
-    ["15 min / mo", "30 min / mo", "500 min / mo", "$0.01 / min"],
-    ["25,000 / mo", "50,000 / mo", "1,500,000 / mo", "$0.50 / 100,000"],
-  ]);
+test("formatGrant and formatPrice render each unit as customers read it", () => {
+  const feature = (unit: "mb" | "count" | "seconds", free: number, resets: boolean, price: { usd: number; per: number; perLabel?: string }) =>
+    ({ id: "x", label: "X", short: "X", unit, free, resets, price }) as const;
+  assert.equal(formatGrant(feature("mb", 512, false, { usd: 0.05, per: 1024 })), "512 MB");
+  assert.equal(formatGrant(feature("mb", 1536, false, { usd: 0.05, per: 1024 })), "1,536 MB");
+  assert.equal(formatGrant(feature("mb", 15360, false, { usd: 0.05, per: 1024 })), "15 GB");
+  assert.equal(formatGrant(feature("seconds", 300, true, { usd: 0.01, per: 60 })), "5 min / mo");
+  assert.equal(formatGrant(feature("count", 5000, true, { usd: 0.5, per: 100_000 })), "5,000 / mo");
+  assert.equal(formatPrice(feature("count", 0, true, { usd: 0.5, per: 100_000 })), "$0.50 / 100,000");
+  assert.equal(formatPrice(feature("mb", 0, false, { usd: 0.05, per: 1024, perLabel: "GB / month" })), "$0.05 / GB / month");
 });
 
-// Seats are owner included: Free stays solo, paid plans get a small team.
-test("seats per plan", () => {
-  assert.equal(PLANS.free.seats, 1);
-  assert.equal(PLANS.early_access.seats, 3);
-  assert.equal(PLANS.cloud.seats, 3);
+test("creditBuys spends the paid plan's included usage on one feature", () => {
+  const [images] = FEATURES.filter((f) => f.id === "image_transformations");
+  assert.ok(close(creditBuys(images) * (images.price.usd / images.price.per), PLANS.early_access.creditUsd));
 });

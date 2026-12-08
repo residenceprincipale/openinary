@@ -99,8 +99,8 @@ created becomes `admin`; later accounts default to `user`.
   and render through `SettingsPage` from `@openinary/dashboard`.
 - Client components use `useOpeninary()` for `apiBaseUrl` / `transformBaseUrl`
   and the authenticated `fetch`, never `process.env` at render time.
-- Folder access: the API passes a `StorageAccess` hook to the core storage
-  route; admins see everything, other users see granted folders (and their
+- Folder access: each bucket's media app passes a `StorageAccess` hook to the
+  storage and upload routes; admins see everything, other users see granted folders (and their
   ancestors) only.
 
 ## Environment
@@ -109,9 +109,10 @@ created becomes `admin`; later accounts default to `user`.
 `MAX_UPLOAD_BODY_MB` (whole request), `MAX_ZIP_MB`, `SHARP_CACHE_MB` (10),
 `SHARP_CONCURRENCY` (1), `STORAGE_LIMIT_MB` (0 = unlimited), `STORAGE_*` for
 S3, `CORS_ORIGIN`.
-`DISABLE_TRANSFORMS=true` runs delivery-only: no `/t`, no video queue, and
-`@openinary/core/light` (no sharp) is used. Set the same variable for the web
-app so the dashboard hides transform/queue/cache and uses the raw originals.
+`DISABLE_TRANSFORMS=true` runs delivery-only: no `/t`, `/authenticated`,
+`/video-status` or `/queue`, and no video worker. Set the same variable for
+the web app so the dashboard hides transform/queue/cache and uses the raw
+originals.
 Runtime transform defaults are saved by the Transforms page to
 `data/transforms.json` (next to `DB_PATH`).
 

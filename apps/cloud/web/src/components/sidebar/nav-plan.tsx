@@ -6,15 +6,15 @@ import Link from "next/link";
 import { Skeleton } from "skullet/react";
 
 import { useSettingsPage } from "@/components/settings/use-settings-page";
-import { Button } from "@openinary/dashboard/ui/button";
-import { CircularProgress } from "@openinary/dashboard/ui/circular-progress";
 import {
+  Button,
+  CircularProgress,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
-} from "@openinary/dashboard/ui/sidebar";
+} from "@openinary/ui";
 import { useHydrated } from "@openinary/dashboard";
-import { CLOUD_AVAILABLE, FEATURES, isMeteredPlan } from "@/lib/usage";
+import { FEATURES, isMeteredPlan } from "@/lib/usage";
 import { client, orpc } from "@/utils/orpc";
 
 const pct = (used: number, granted: number) =>
@@ -37,7 +37,7 @@ export function UsagePanel() {
   const { data } = useQuery(orpc.usage.get.queryOptions());
 
   return (
-    <Skeleton data={data} sample={SAMPLE_USAGE} label="Loading usage">
+    <Skeleton data={data} sample={SAMPLE_USAGE} id="sidebar-usage" label="Loading usage">
       {(data) => <UsageRows data={data} />}
     </Skeleton>
   );

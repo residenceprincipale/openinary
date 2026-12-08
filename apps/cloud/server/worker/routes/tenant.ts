@@ -2,35 +2,29 @@
 
 import type { Context, Hono, Next } from "hono";
 import type { CustomerData } from "../../shared/autumn.js";
+import { can, isWriteMethod, type Role } from "../../shared/permissions.js";
 import { tenantRootFor } from "../../shared/tenant.js";
-import { auth } from "../lib/auth.js";
-import { activeBucketFor, resolveAccount } from "../lib/account.js";
-import { getActiveBucketId } from "../lib/bucket.js";
+import { activeBucketFor } from "../lib/account.js";
+import { sealedConnection } from "../lib/external-bucket.js";
+import { mediaBucketFor } from "../lib/external-media.js";
+import { actorOfRequest, type EventAction, recordEvent } from "../lib/events.js";
+import { identify } from "../lib/identity.js";
 import { meterFor } from "../lib/meter.js";
+import type { MediaTenant } from "../media-ops.js";
 
 type TenantVars = {
   tenantRoot: string;
   userId: string;
   bucketId: string;
   customerData: CustomerData;
+  /** Set on first use by mediaOf. */
+  media?: Promise<R2Bucket>;
+  /** The caller's role, from applySessionTenant (unset for presigned uploads). */
+  role?: Role;
 };
 export type AppEnv = { Bindings: Env; Variables: TenantVars };
 export type App = Hono<AppEnv>;
 export type Ctx = Context<AppEnv>;
-
-/**
- * An API key may arrive as `x-api-key` (the dashboard's own convention) or as
- * `Authorization: Bearer` - the latter is what @openinary/upload-token's
- * signUpload() sends, and it's the shape a self-hosted instance accepts, so
- * supporting both is what lets one integration target either deployment.
- */
-export function apiKeyFrom(c: Ctx): string | null {
-  const header = c.req.header("x-api-key");
-  if (header) return header;
-  const authorization = c.req.header("Authorization");
-  const bearer = authorization?.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
-  return bearer || null;
-}
 
 /** Sets the tenant variables every media route reads. */
 export function setTenant(
@@ -45,69 +39,95 @@ export function setTenant(
   c.set("customerData", customerData);
 }
 
-/** Meters a change in stored originals against the request's account. */
+/**
+ * Where this request's bucket keeps its originals: the R2 binding, or the
+ * router to the customer's own bucket (lib/external-bucket.ts). Resolved once
+ * per request.
+ */
+export function mediaOf(c: Ctx): Promise<R2Bucket> {
+  let media = c.get("media");
+  if (!media) {
+    media = mediaBucketFor(c.env, c.get("userId"), c.get("bucketId"));
+    c.set("media", media);
+  }
+  return media;
+}
+
+/** Whether the request's bucket keeps its originals in the customer's own storage. */
+export const isExternal = async (c: Ctx) =>
+  (await sealedConnection(c.env.BUCKET_OWNERS, c.get("bucketId"))) !== null;
+
+/**
+ * Meters a change in stored originals against the request's account. Not for
+ * an external bucket: the customer pays their provider for that storage.
+ */
 export function meterStorage(c: Ctx, bytes: number): void {
   c.executionCtx.waitUntil(
-    meterFor(c.env.USAGE_METER, c.get("userId")).trackStorage(
-      bytes,
-      c.get("customerData"),
+    (async () => {
+      if (await isExternal(c)) return;
+      await meterFor(c.env.USAGE_METER, c.get("userId")).trackStorage(
+        bytes,
+        c.get("customerData"),
+      );
+    })(),
+  );
+}
+
+/** The request's bucket, for media-ops.ts. */
+export function tenantOf(c: Ctx): MediaTenant {
+  return {
+    accountId: c.get("userId"),
+    bucketId: c.get("bucketId"),
+    tenantRoot: c.get("tenantRoot"),
+    media: () => mediaOf(c),
+    meterStorage: (bytes) => meterStorage(c, bytes),
+    defer: (promise) => c.executionCtx.waitUntil(promise),
+    event: (action, target) => recordRequestEvent(c, action, target),
+  };
+}
+
+/** The activity feed's line for this request's change, written past the response. */
+export function recordRequestEvent(c: Ctx, action: EventAction, target: string, count?: number): void {
+  const accountId = c.get("userId");
+  const bucketId = c.get("bucketId");
+  c.executionCtx.waitUntil(
+    actorOfRequest(c.req.raw).then((actor) =>
+      recordEvent(accountId, { actor, action, target, count, bucketId }),
     ),
   );
 }
 
 /**
- * Resolves the caller from either a dashboard session cookie or an API key,
- * and picks the bucket the request operates on. False = unauthenticated.
- *
- * A key created with a bucket scope pins that bucket (its `metadata.bucketId`);
- * an unscoped key - like a session - follows whichever bucket the account has
- * marked active. tenantRoot always embeds the *owner's* userId, so a key can
- * never reach another account's storage even if its metadata were tampered
- * with.
- *
- * The key path deliberately does NOT go through getSession(): better-auth only
- * turns an API key into a session when the plugin's `enableSessionForAPIKeys`
- * is on, and turning that on globally would let a media key act as a full
- * dashboard session on every oRPC procedure too - deleting buckets, minting
- * further keys. verifyApiKey gives us the owner directly, so the key stays
- * scoped to exactly these media routes.
+ * Resolves the caller (lib/identity.ts) and picks the bucket the request
+ * operates on. False = unauthenticated. tenantRoot always embeds the
+ * account's id, so a key can never reach another account's storage even if
+ * its metadata were tampered with.
  */
 export async function applySessionTenant(c: Ctx): Promise<boolean> {
-  const key = apiKeyFrom(c);
-  if (key) {
-    const { valid, key: verified } = await auth.api.verifyApiKey({
-      body: { key },
-    });
-    if (!valid || !verified?.referenceId) return false;
-    const scoped = (verified.metadata as { bucketId?: unknown } | null)
-      ?.bucketId;
-    const userId = verified.referenceId;
-    const bucketId =
-      typeof scoped === "string" ? scoped : await getActiveBucketId(userId);
-    // No name/email on a key-authenticated request: the account is long since
-    // created in Autumn by the time it can mint keys.
-    setTenant(c, userId, bucketId, {});
-    return true;
-  }
-
-  const session = await auth.api.getSession({ headers: c.req.raw.headers });
-  if (!session?.user) return false;
-  // Any role may work with media, so no permission check: only which account.
-  const account = await resolveAccount(session);
-  setTenant(
-    c,
-    account.accountId,
-    await activeBucketFor(account),
-    // Autumn's customer is the owner's: a member's details stay out of it.
-    account.memberId
-      ? {}
-      : { name: session.user.name, email: session.user.email },
-  );
+  const identity = await identify(c.req.raw);
+  if (!identity) return false;
+  setTenant(c, identity.accountId, await activeBucketFor(identity), identity.customerData);
+  c.set("role", identity.role);
   return true;
+}
+
+/**
+ * A viewer's write, refused: viewers browse and copy links, nothing else.
+ * Undefined when the request may go on. Call after applySessionTenant.
+ */
+export function refuseReadOnly(c: Ctx): Response | undefined {
+  const role = c.get("role");
+  if (role && isWriteMethod(c.req.method) && !can(role, "media.write"))
+    return c.json(
+      { error: "Forbidden", message: "Your role can only browse files and copy links." },
+      403,
+    );
 }
 
 export async function requireTenant(c: Ctx, next: Next) {
   if (!(await applySessionTenant(c)))
     return c.json({ error: "Unauthorized" }, 401);
+  const refused = refuseReadOnly(c);
+  if (refused) return refused;
   await next();
 }

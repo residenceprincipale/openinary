@@ -1,206 +1,146 @@
 "use client";
 
 import {
-  type UsageColumn,
-  UsageCell,
-  UsageDashboard,
-  type UsageEvent,
-  UsageTable,
-  UsageTime,
-} from "@openinary/ui";
-import { useQuery } from "@tanstack/react-query";
-import { Info } from "lucide-react";
+  ActivityScreen,
+  type ActLog,
+  type LogFilters,
+  lastDays,
+  splitDelivery,
+} from "@openinary/dashboard";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useRouter } from "next/navigation";
+import { useState } from "react";
 
-import { formatSeconds, splitDelivery } from "@openinary/dashboard";
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@openinary/dashboard/ui/tooltip";
-import { FEATURES, formatUsd, isMeteredPlan } from "@/lib/usage";
-import { cn } from "@/lib/utils";
+import { useBucketSwitch } from "@/components/sidebar/bucket-switch-context";
+import { isMeteredPlan, usageUsd } from "@/lib/usage";
 import { orpc } from "@/utils/orpc";
 
-const RATES = Object.fromEntries(FEATURES.map((f) => [f.id, f.rate])) as Record<
-  string,
-  number
->;
+const SERVER_URL = process.env.NEXT_PUBLIC_SERVER_URL ?? "";
+const DAY = 86_400_000;
 
-// Wire format is single-letter keys (see apps/cloud/server/worker/lib/delivery-log.ts -
-// up to MAX_EVENTS of these per account are stored and shipped, so the names
-// are paid for by the byte). Expanded once, here.
-type Delivery = {
-  t: number;
-  b: string;
-  p: string;
-  k: "image" | "video" | "other";
-  c: "HIT" | "MISS" | "ORIGINAL" | "NONE";
-  s: number;
-  cdn: 0 | 1;
-  img: 0 | 1;
+const NO_FILTERS: LogFilters = {
+  period: "30d",
+  status: "any",
+  cache: null,
+  bucketId: null,
+  search: null,
 };
 
-type VideoJob = {
-  id: string;
-  bucket: string;
-  path: string;
-  params: string;
-  status: string;
-  createdAt: number;
-  seconds: number | null;
-  metered: boolean;
-};
-
-/** What this one delivery added to the metered balances, in plain units. */
-function deliveryUsage(delivery: Delivery): string {
-  const parts: string[] = [];
-  if (delivery.cdn) parts.push("1 CDN request");
-  if (delivery.img) parts.push("1 transformation");
-  return parts.length > 0 ? parts.join(" + ") : "Nothing billed";
-}
-
-function deliveryCost(delivery: Delivery): number {
-  return (
-    delivery.cdn * (RATES.cdn_requests ?? 0) +
-    delivery.img * (RATES.image_transformations ?? 0)
-  );
-}
-
+/**
+ * Settings > Activity on Cloud: Autumn's daily usage (usage.history) and the
+ * request log from the delivery log in Axiom (usage.deliveries), filtered
+ * and paged on the server; Export CSV streams every matching request
+ * (GET /api/activity/deliveries.csv).
+ */
 export function ActivityTab() {
-  const { data, isLoading, isError, isFetching, refetch } = useQuery({
-    ...orpc.usage.activity.queryOptions(),
-    // The log is live by construction: the meter serves the current window
-    // out of memory, so a refetch always reflects traffic from a second ago.
-    refetchInterval: 10_000,
-  });
+  const router = useRouter();
+  const { switchToBucket } = useBucketSwitch();
+  const [filters, setFilters] = useState<LogFilters>(NO_FILTERS);
+  const log = useInfiniteQuery(
+    orpc.usage.deliveries.infiniteOptions({
+      input: (cursor: string | null) => ({ ...filters, cursor }),
+      initialPageParam: null as string | null,
+      getNextPageParam: (page) => page.nextCursor,
+      // New requests show up at the top while only the first page is open;
+      // refetching several pages would query the log for each of them.
+      refetchInterval: (query) =>
+        (query.state.data?.pages.length ?? 0) <= 1 ? 15_000 : false,
+    }),
+  );
+  const buckets = useQuery(orpc.bucket.list.queryOptions());
+  // Shares its cache with Billing. Cost only on a metered plan: on Free
+  // nothing here can cost anything.
+  const plan = useQuery(orpc.usage.get.queryOptions());
+  const showCost = isMeteredPlan(plan.data?.planId);
+  const start = Math.floor(Date.now() / DAY) * DAY - 29 * DAY;
+  const history = useQuery(
+    orpc.usage.history.queryOptions({ input: { start } }),
+  );
 
-  // Pay as you go needs a metered plan (see billing-tab): on Free nothing served
-  // here can ever cost anything, so a column of $0.00 would be noise at best
-  // and a scare at worst. Shares its cache with the Plan tab, so this costs no
-  // round-trip.
-  const { data: plan } = useQuery(orpc.usage.get.queryOptions());
-  const showCost = isMeteredPlan(plan?.planId);
+  const nameOf = (id: string) =>
+    buckets.data?.find((b) => b.id === id)?.name ?? id;
+  const days =
+    history.data &&
+    lastDays(30, (day) => {
+      const v =
+        history.data.find((h) => Math.floor(h.day / DAY) * DAY === day)
+          ?.values ?? {};
+      return {
+        deliveries: v.cdn_requests ?? 0,
+        transforms: v.image_transformations ?? 0,
+        video: v.video_processing_seconds ?? 0,
+        cost: showCost ? usageUsd(v) : null,
+      };
+    });
 
-  const deliveries = (data?.deliveries ?? []) as Delivery[];
-  const videoJobs = (data?.videoJobs ?? []) as VideoJob[];
-
-  const events: UsageEvent[] = deliveries.map((delivery, index) => {
-    const cost = deliveryCost(delivery);
+  const deliveries = log.data?.pages.flatMap((page) => page.deliveries);
+  const logs: ActLog[] | undefined = deliveries?.map((d) => {
+    const { transform, file } = splitDelivery(d.p);
     return {
-      id: `${delivery.t}-${index}`,
-      time: delivery.t,
-      status: delivery.s,
-      kind: delivery.k,
-      ...splitDelivery(delivery.p),
-      extra: {
-        Bucket: delivery.b,
-        Cache: delivery.c,
-        Usage: deliveryUsage(delivery),
-        ...(showCost && { Cost: cost > 0 ? formatUsd(cost) : "-" }),
-      },
+      id: d.id,
+      t: d.t,
+      status: d.s,
+      path: `/t/${d.p}`,
+      file,
+      transform,
+      kind: d.k,
+      bucket: nameOf(d.b),
+      cache: d.c,
+      url: `${SERVER_URL}/b/${d.b}/t/${d.p}`,
+      billed: d.cdn ? "1 CDN request" : "Nothing billed",
     };
   });
 
-  const jobColumns: UsageColumn<VideoJob>[] = [
-    { header: "Time", cell: (job) => <UsageTime time={job.createdAt} /> },
-    {
-      header: "Status",
-      cell: (job) => (
-        <span
-          className={cn(
-            job.status === "failed" && "text-destructive",
-            job.status === "processing" && "text-shimmer",
-          )}
-        >
-          {job.status}
-        </span>
-      ),
-    },
-    {
-      header: "File",
-      className: "max-w-0 w-full",
-      cell: (job) => <UsageCell detail={job.params || "-"} value={job.path} />,
-    },
-    { header: "Bucket", className: "whitespace-nowrap", cell: (job) => job.bucket },
-    {
-      header: "Billed",
-      className: "whitespace-nowrap tabular-nums",
-      cell: (job) =>
-        job.seconds === null
-          ? "not yet measured"
-          : `${formatSeconds(job.seconds)}${job.metered ? "" : " (pending)"}`,
-    },
-    ...(showCost
-      ? [
-          {
-            header: "Cost",
-            className: "whitespace-nowrap tabular-nums",
-            cell: (job: VideoJob) =>
-              job.seconds === null
-                ? "-"
-                : formatUsd(
-                    job.seconds * (RATES.video_processing_seconds ?? 0),
-                  ),
-          },
-        ]
-      : []),
-  ];
+  const exportCsv = async () => {
+    const params = new URLSearchParams();
+    for (const [key, value] of Object.entries(filters))
+      params.set(key, value ?? "");
+    const response = await fetch(
+      `${SERVER_URL}/api/activity/deliveries.csv?${params}`,
+      { credentials: "include" },
+    );
+    if (!response.ok) throw new Error("Couldn't export the log. Try again.");
+    const name =
+      response.headers
+        .get("Content-Disposition")
+        ?.match(/filename="([^"]+)"/)?.[1] ?? "openinary-logs.csv";
+    const url = URL.createObjectURL(await response.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  };
 
   return (
-    <div className="space-y-8">
-      <UsageDashboard
-        events={events}
-        isError={isError}
-        isLoading={isLoading}
-        isRefreshing={isFetching}
-        limit={data?.limit ?? Infinity}
-        onRefresh={() => refetch()}
-      />
-
-      <section className="space-y-3">
-        <div>
-          <h3 className="flex items-center gap-1 font-semibold text-sm">
-            Video processing
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  aria-label="About video processing time"
-                  className="text-muted-foreground transition-colors hover:text-foreground"
-                  type="button"
-                >
-                  <Info className="size-3" />
-                </button>
-              </TooltipTrigger>
-              <TooltipContent className="max-w-64">
-                Time is the wall clock the transcoder actually spent on the
-                job, not the length of your video. It is the exact quantity
-                billed, so this figure and your Video processing usage always
-                agree.
-              </TooltipContent>
-            </Tooltip>
-          </h3>
-          <p className="mt-1 text-[13px] text-muted-foreground">
-            Every transcode this account has run, with the processing time each
-            one was charged for.
-          </p>
-        </div>
-        <UsageTable
-          id="video-jobs"
-          columns={jobColumns}
-          empty="No video has been processed yet."
-          isError={isError}
-          isLoading={isLoading}
-          rowKey={(job) => job.id}
-          rows={videoJobs}
-        />
-      </section>
-
-      {showCost && (
-        <p className="text-muted-foreground text-xs">
-          Costs shown are the pay-as-you-go rate for each unit. They only become
-          payable once the plan's included allowance runs out.
-        </p>
-      )}
-    </div>
+    <ActivityScreen
+      cloud
+      days={days}
+      daysLoading={history.isLoading}
+      daysError={history.isError ? "Couldn't load the usage." : null}
+      onRetryDays={() => void history.refetch()}
+      logs={logs}
+      logsLoading={log.isLoading}
+      logsError={
+        log.isError && !log.data ? "Couldn't load the requests." : null
+      }
+      onRetryLogs={() => void log.refetch()}
+      limit={log.data?.pages[0]?.pageSize ?? 100}
+      query={{
+        filters,
+        onFilters: setFilters,
+        buckets: (buckets.data ?? []).map((b) => ({ id: b.id, name: b.name })),
+        hasMore: log.hasNextPage,
+        loadingMore: log.isFetchingNextPage,
+        onLoadMore: () => void log.fetchNextPage(),
+        onExport: exportCsv,
+        retentionDays: log.data?.pages[0]?.retentionDays ?? 30,
+      }}
+      onOpenAsset={async (l) => {
+        const b = deliveries?.find((d) => d.id === l.id)?.b;
+        if (b) await switchToBucket(b);
+        router.push("/");
+      }}
+    />
   );
 }

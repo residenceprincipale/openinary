@@ -1,5 +1,8 @@
 import crypto from "crypto";
-import { getDb } from "shared";
+import type { Context } from "hono";
+import { getDatabase } from "shared";
+import type { StorageAccess } from "@openinary/core";
+import type { AuthVariables } from "../middleware/auth";
 
 export interface FolderPermission {
   id: string;
@@ -8,72 +11,104 @@ export interface FolderPermission {
   permission: string;
   created_by: string;
   created_at: number;
-  email?: string;
-  name?: string;
+  email?: string | null;
+  name?: string | null;
 }
 
-/** True when `userId` has a grant on `path` or on one of its parents. */
-export function hasPermission(path: string, userId: string): boolean {
+function selfAndParents(path: string): string[] {
   const segments = path.replace(/^\/+|\/+$/g, "").split("/").filter(Boolean);
-  const prefixes: string[] = [""];
+  const prefixes = [""];
   for (const segment of segments) {
     const previous = prefixes[prefixes.length - 1];
     prefixes.push(previous ? `${previous}/${segment}` : segment);
   }
-  const stmt = getDb().prepare(
-    "SELECT 1 FROM folder_permissions WHERE folder_path = ? AND user_id = ? LIMIT 1",
-  );
-  return prefixes.some((prefix) => stmt.get(prefix, userId));
+  return prefixes;
 }
 
-export function getUserAccessiblePaths(userId: string): string[] {
-  return (
-    getDb()
-      .prepare("SELECT DISTINCT folder_path FROM folder_permissions WHERE user_id = ?")
-      .all(userId) as { folder_path: string }[]
-  ).map((row) => row.folder_path);
+/** True when `userId` has a grant on `path` or on one of its parents. */
+export async function hasPermission(path: string, userId: string): Promise<boolean> {
+  const row = await (await getDatabase())
+    .selectFrom("folder_permissions")
+    .select("id")
+    .where("user_id", "=", userId)
+    .where("folder_path", "in", selfAndParents(path))
+    .executeTakeFirst();
+  return !!row;
 }
 
-export function isPathAccessible(
-  filePath: string,
-  accessiblePaths: string[],
-): boolean {
-  if (accessiblePaths.length === 0) return false;
-  return accessiblePaths.some(
-    (path) => filePath === path || filePath.startsWith(`${path}/`),
-  );
+export async function getUserAccessiblePaths(userId: string): Promise<string[]> {
+  const rows = await (await getDatabase())
+    .selectFrom("folder_permissions")
+    .select("folder_path")
+    .distinct()
+    .where("user_id", "=", userId)
+    .execute();
+  return rows.map((row) => row.folder_path);
 }
 
-export function grantPermission(
+export async function grantPermission(
   folderPath: string,
   userId: string,
   grantedBy: string,
   permission: "view" | "edit" | "admin" = "edit",
-): void {
-  getDb()
-    .prepare(
-      `INSERT INTO folder_permissions (id, folder_path, user_id, permission, created_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(folder_path, user_id) DO UPDATE SET permission = excluded.permission`,
+): Promise<void> {
+  await (await getDatabase())
+    .insertInto("folder_permissions")
+    .values({
+      id: crypto.randomUUID(),
+      folder_path: folderPath,
+      user_id: userId,
+      permission,
+      created_by: grantedBy,
+      created_at: Date.now(),
+    })
+    .onConflict((oc) =>
+      oc.columns(["folder_path", "user_id"]).doUpdateSet({ permission }),
     )
-    .run(crypto.randomUUID(), folderPath, userId, permission, grantedBy, Date.now());
+    .execute();
 }
 
-export function revokePermission(folderPath: string, userId: string): void {
-  getDb()
-    .prepare("DELETE FROM folder_permissions WHERE folder_path = ? AND user_id = ?")
-    .run(folderPath, userId);
+export async function revokePermission(folderPath: string, userId: string): Promise<void> {
+  await (await getDatabase())
+    .deleteFrom("folder_permissions")
+    .where("folder_path", "=", folderPath)
+    .where("user_id", "=", userId)
+    .execute();
 }
 
 /** Grants on one folder, with the users' names for the share dialog. */
-export function listPermissions(folderPath: string): FolderPermission[] {
-  return getDb()
-    .prepare(
-      `SELECT p.*, u.email, u.name
-       FROM folder_permissions p
-       LEFT JOIN user u ON u.id = p.user_id
-       WHERE p.folder_path = ?
-       ORDER BY u.email ASC`,
-    )
-    .all(folderPath) as FolderPermission[];
+export async function listPermissions(folderPath: string): Promise<FolderPermission[]> {
+  return (await getDatabase())
+    .selectFrom("folder_permissions as p")
+    .leftJoin("user as u", "u.id", "p.user_id")
+    .selectAll("p")
+    .select(["u.email", "u.name"])
+    .where("p.folder_path", "=", folderPath)
+    .orderBy("u.email", "asc")
+    .execute();
 }
+
+export async function userIdByEmail(email: string): Promise<string | undefined> {
+  const row = await (await getDatabase())
+    .selectFrom("user")
+    .select("id")
+    .where("email", "=", email)
+    .executeTakeFirst();
+  return row?.id;
+}
+
+export const folderAccess: StorageAccess = {
+  async visiblePaths(c) {
+    const user = (c as Context<AuthVariables>).get("user");
+    if (!user) return [];
+    if (user.role === "admin") return null;
+    const granted = await getUserAccessiblePaths(user.id);
+    return granted.length === 0 ? null : granted;
+  },
+  async canWrite(c, folder) {
+    const user = (c as Context<AuthVariables>).get("user");
+    if (!user || user.role === "admin") return true;
+    if ((await getUserAccessiblePaths(user.id)).length === 0) return true;
+    return hasPermission(folder, user.id);
+  },
+};

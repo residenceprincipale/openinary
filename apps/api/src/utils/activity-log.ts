@@ -7,8 +7,9 @@ import {
   isTransformableImageExt,
   isVideoExt,
   seenRecently,
+  splitTransformPath,
 } from "@openinary/core/url";
-import { type Db, kvGet, kvInit } from "shared";
+import { APP_STATE_KEYS, type Database, kvGet, kvInit, sql } from "shared";
 
 // Shared with the Cloud, which bills on the same rules.
 export { isOpeningRange, seenRecently } from "@openinary/core/url";
@@ -23,7 +24,39 @@ export type DeliveryEvent = {
   k: DeliveryKind;
   /** HTTP status actually returned to the caller. */
   s: number;
+} & DeliveryMeta;
+
+/**
+ * A line's details for the dashboard's log detail, stored as one JSON column
+ * (absent on lines older than it). Short keys, like the rest of the wire.
+ */
+export type DeliveryMeta = {
+  /** Bucket id, "" for the default one. */
+  b?: string;
+  /** Same words as the Cloud's log: from the cache, newly made, the original as is, nothing served. */
+  c?: "HIT" | "MISS" | "ORIGINAL" | "NONE";
+  /** Bytes sent, when the response said. */
+  z?: number;
+  /** Time to the response, ms. */
+  ms?: number;
+  /** User-Agent, truncated. */
+  ua?: string;
+  /** Referer, truncated. */
+  ref?: string;
+  /** The X-Request-Id the response carried. */
+  rid?: string;
 };
+
+const metaOf = (e: DeliveryMeta & { bucket?: string }): string =>
+  JSON.stringify({
+    b: e.bucket ?? e.b ?? "",
+    c: e.c,
+    z: e.z,
+    ms: e.ms,
+    ua: e.ua?.slice(0, 160),
+    ref: e.ref?.slice(0, 200),
+    rid: e.rid,
+  } satisfies DeliveryMeta);
 
 /** One hour of deliveries of one kind. Wire format, like DeliveryEvent. */
 export type DeliveryCount = {
@@ -39,6 +72,9 @@ export type DeliveryCount = {
 export const LOG_LIMIT = 500;
 
 const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+// The Home reads 30 days of per-file counts; twice that leaves room.
+const PATHS_RETENTION_MS = 60 * DAY_MS;
 // The log keeps lines for the table; the counts keep the chart honest past
 // them, at one row per hour and kind whatever the traffic.
 const COUNTS_RETENTION_MS = 365 * 24 * HOUR_MS;
@@ -67,27 +103,39 @@ export function isDashboardTraffic(cookie: string | undefined): boolean {
 }
 
 export class ActivityLog {
-  #db: Db;
+  readonly #resolveDb: () => Promise<Database>;
   #seen = new Map<string, number>();
   #prunedHour = 0;
+  #prunedDay = 0;
 
-  /** `db` must already be migrated, as shared's openDb leaves it. */
-  constructor(db: Db) {
-    this.#db = db;
+  /**
+   * `db` is a migrated database (as openDatabase leaves it), or a function
+   * returning one (shared's getDatabase), so the log can be built at import
+   * time before the database is open.
+   */
+  constructor(db: Database | (() => Promise<Database>)) {
+    this.#resolveDb = typeof db === "function" ? db : () => Promise.resolve(db);
   }
 
   /**
    * Records one delivery unless it is a repeat of one just recorded: a line
    * in the log and one more in its hour's count. `viewer` tells visitors
-   * apart, so two people opening the same asset are two lines.
+   * apart, so two people opening the same asset are two lines. Resolves once
+   * written; callers serving an image don't wait for it (see logDelivery).
    */
-  // ponytail: one synchronous transaction per public delivery. Batch the
-  // counts in memory behind a timer if an instance ever serves enough traffic
-  // for that to show.
-  recordDelivery(
-    event: Omit<DeliveryEvent, "k" | "t"> & { t?: number },
+  // ponytail: one transaction per public delivery. Batch the counts in
+  // memory behind a timer if an instance ever serves enough traffic for that
+  // to show.
+  async recordDelivery(
+    event: Omit<DeliveryEvent, "k" | "t"> & {
+      t?: number;
+      /** The bucket that served it ("" for the default). */
+      bucket?: string;
+      /** It made a new derivative rather than coming from cache. */
+      transformed?: boolean;
+    },
     viewer: string,
-  ): void {
+  ): Promise<void> {
     const t = event.t ?? Date.now();
     if (seenRecently(this.#seen, `${viewer}|${event.p}`, t)) return;
 
@@ -95,67 +143,160 @@ export class ActivityLog {
     const kind = deliveryKind(path);
     const hour = Math.floor(t / HOUR_MS) * HOUR_MS;
     const failed = event.s >= 400 ? 1 : 0;
+    // Once per hour is plenty to keep the counts at a year.
+    const prune = hour !== this.#prunedHour;
+    if (prune) this.#prunedHour = hour;
+    const day = Math.floor(t / DAY_MS) * DAY_MS;
+    const prunePaths = day !== this.#prunedDay;
+    if (prunePaths) this.#prunedDay = day;
+    // Counted per original: "w_100/a.jpg" and "a.jpg" are the same file.
+    const file = splitTransformPath(path).filePath || path;
+    const transformed = event.transformed ? 1 : 0;
 
-    this.#db.transaction(() => {
-      const { lastInsertRowid } = this.#db
-        .prepare(
-          "INSERT INTO delivery_log (t, path, kind, status) VALUES (?, ?, ?, ?)",
+    const db = await this.#resolveDb();
+    await db.transaction().execute(async (trx) => {
+      const { id } = await trx
+        .insertInto("delivery_log")
+        .values({ t, path, kind, status: event.s, meta: metaOf(event) })
+        .returning("id")
+        .executeTakeFirstOrThrow();
+      await trx
+        .deleteFrom("delivery_log")
+        .where("id", "<=", Number(id) - LOG_LIMIT)
+        .execute();
+      await trx
+        .insertInto("delivery_counts")
+        .values({ hour, kind, delivered: 1 - failed, failed })
+        .onConflict((oc) =>
+          oc.columns(["hour", "kind"]).doUpdateSet((eb) => ({
+            delivered: eb("delivery_counts.delivered", "+", eb.ref("excluded.delivered")),
+            failed: eb("delivery_counts.failed", "+", eb.ref("excluded.failed")),
+          })),
         )
-        .run(t, path, kind, event.s);
-      this.#db
-        .prepare("DELETE FROM delivery_log WHERE id <= ?")
-        .run(Number(lastInsertRowid) - LOG_LIMIT);
-      this.#db
-        .prepare(
-          `INSERT INTO delivery_counts (hour, kind, delivered, failed) VALUES (?, ?, ?, ?)
-           ON CONFLICT(hour, kind) DO UPDATE SET
-             delivered = delivered + excluded.delivered,
-             failed = failed + excluded.failed`,
-        )
-        .run(hour, kind, 1 - failed, failed);
-      // Once per hour is plenty to keep the table at a year.
-      if (hour !== this.#prunedHour) {
-        this.#prunedHour = hour;
-        this.#db
-          .prepare("DELETE FROM delivery_counts WHERE hour < ?")
-          .run(hour - COUNTS_RETENTION_MS);
+        .execute();
+      if (prune) {
+        await trx
+          .deleteFrom("delivery_counts")
+          .where("hour", "<", hour - COUNTS_RETENTION_MS)
+          .execute();
       }
-    })();
+      // Only what was actually served makes a file "most delivered".
+      if (!failed) {
+        await trx
+          .insertInto("delivery_paths")
+          .values({ day, bucket: event.bucket ?? "", path: file, delivered: 1, transformed })
+          .onConflict((oc) =>
+            oc.columns(["day", "bucket", "path"]).doUpdateSet((eb) => ({
+              delivered: eb("delivery_paths.delivered", "+", eb.ref("excluded.delivered")),
+              transformed: eb("delivery_paths.transformed", "+", eb.ref("excluded.transformed")),
+            })),
+          )
+          .execute();
+      }
+      if (prunePaths) {
+        await trx
+          .deleteFrom("delivery_paths")
+          .where("day", "<", day - PATHS_RETENTION_MS)
+          .execute();
+      }
+    });
   }
 
   /** Hourly counts from `since` (epoch ms) on, oldest first. */
-  counts(since: number): DeliveryCount[] {
-    return this.#db
-      .prepare(
-        "SELECT hour AS t, kind AS k, delivered AS d, failed AS f FROM delivery_counts WHERE hour >= ? ORDER BY hour",
-      )
-      .all(Math.floor(since / HOUR_MS) * HOUR_MS) as DeliveryCount[];
+  async counts(since: number): Promise<DeliveryCount[]> {
+    const db = await this.#resolveDb();
+    const rows = await db
+      .selectFrom("delivery_counts")
+      .select(["hour as t", "kind as k", "delivered as d", "failed as f"])
+      .where("hour", ">=", Math.floor(since / HOUR_MS) * HOUR_MS)
+      .orderBy("hour")
+      .execute();
+    return rows as DeliveryCount[];
+  }
+
+  /** The files delivered most since `since` (epoch ms), most first. */
+  async topPaths(
+    since: number,
+    limit: number,
+  ): Promise<{ bucket: string; path: string; n: number }[]> {
+    const db = await this.#resolveDb();
+    const rows = await db
+      .selectFrom("delivery_paths")
+      .select(["bucket", "path", (eb) => eb.fn.sum<number>("delivered").as("n")])
+      .where("day", ">=", Math.floor(since / DAY_MS) * DAY_MS)
+      .groupBy(["bucket", "path"])
+      .orderBy("n", "desc")
+      .orderBy("path")
+      .limit(limit)
+      .execute();
+    return rows.map((r) => ({ bucket: r.bucket, path: r.path, n: Number(r.n) }));
+  }
+
+  /** Served deliveries and new derivatives per day and bucket ("" = default) from `since` on. */
+  async daily(since: number): Promise<{ day: number; bucket: string; d: number; x: number }[]> {
+    const db = await this.#resolveDb();
+    const rows = await db
+      .selectFrom("delivery_paths")
+      .select([
+        "day",
+        "bucket",
+        (eb) => eb.fn.sum<number>("delivered").as("d"),
+        (eb) => eb.fn.sum<number>("transformed").as("x"),
+      ])
+      .where("day", ">=", Math.floor(since / DAY_MS) * DAY_MS)
+      .groupBy(["day", "bucket"])
+      .orderBy("day")
+      .execute();
+    return rows.map((r) => ({ day: Number(r.day), bucket: r.bucket, d: Number(r.d), x: Number(r.x) }));
+  }
+
+  /** New derivatives made for public deliveries since `since` (epoch ms). */
+  async transformations(since: number): Promise<number> {
+    const db = await this.#resolveDb();
+    const row = await db
+      .selectFrom("delivery_paths")
+      .select((eb) => eb.fn.sum<number>("transformed").as("n"))
+      .where("day", ">=", Math.floor(since / DAY_MS) * DAY_MS)
+      .executeTakeFirst();
+    return Number(row?.n ?? 0);
   }
 
   /** Newest first. */
-  deliveries(): DeliveryEvent[] {
-    return this.#db
-      .prepare(
-        "SELECT t, path AS p, kind AS k, status AS s FROM delivery_log ORDER BY id DESC LIMIT ?",
-      )
-      .all(LOG_LIMIT) as DeliveryEvent[];
+  async deliveries(): Promise<DeliveryEvent[]> {
+    const db = await this.#resolveDb();
+    const rows = await db
+      .selectFrom("delivery_log")
+      .select(["t", "path as p", "kind as k", "status as s", "meta"])
+      .orderBy("id", "desc")
+      .limit(LOG_LIMIT)
+      .execute();
+    return rows.map(({ meta, ...row }) => {
+      let details: DeliveryMeta = {};
+      try {
+        details = meta ? (JSON.parse(meta) as DeliveryMeta) : {};
+      } catch {}
+      return { ...details, ...(row as Omit<DeliveryEvent, keyof DeliveryMeta>) };
+    });
   }
 
   /** True once anything was served to the public with a 2xx. */
-  hasDelivered(): boolean {
-    return !!this.#db
-      .prepare(
-        "SELECT 1 FROM delivery_log WHERE status BETWEEN 200 AND 299 LIMIT 1",
-      )
-      .get();
+  async hasDelivered(): Promise<boolean> {
+    const db = await this.#resolveDb();
+    return !!(await db
+      .selectFrom("delivery_log")
+      .select(sql<number>`1`.as("one"))
+      .where("status", ">=", 200)
+      .where("status", "<=", 299)
+      .limit(1)
+      .executeTakeFirst());
   }
 
   /** An upload that came from an app (API key or signature), not from here. */
-  markApiUpload(): void {
-    kvInit(this.#db, "api_upload_seen", "1");
+  async markApiUpload(): Promise<void> {
+    await kvInit(await this.#resolveDb(), APP_STATE_KEYS.apiUploadSeen, "1");
   }
 
-  apiUploadSeen(): boolean {
-    return kvGet(this.#db, "api_upload_seen") !== undefined;
+  async apiUploadSeen(): Promise<boolean> {
+    return (await kvGet(await this.#resolveDb(), APP_STATE_KEYS.apiUploadSeen)) !== undefined;
   }
 }

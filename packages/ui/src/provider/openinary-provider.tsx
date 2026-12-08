@@ -15,8 +15,6 @@ export interface OpeninaryConfig {
   transformBaseUrl: string | null;
   /** Every request the package makes goes through this. */
   fetch: OpeninaryFetch;
-  /** The API runs with DISABLE_TRANSFORMS: no /t, no video queue. */
-  transformsDisabled: boolean;
   /**
    * Browse and download only: no upload, new folder, rename, move or delete
    * anywhere in the package. UX only; the API refuses the writes either way.
@@ -35,7 +33,6 @@ export interface OpeninaryProviderProps {
    *  Cannot be passed as a prop from a Server Component — functions aren't
    *  serializable across the RSC boundary. */
   fetch?: OpeninaryFetch;
-  transformsDisabled?: boolean;
   /** Hide every control that changes media (a read-only role). Default false. */
   readOnly?: boolean;
   children: React.ReactNode;
@@ -49,7 +46,6 @@ export function OpeninaryProvider({
   apiBaseUrl,
   transformBaseUrl,
   fetch: fetchImpl,
-  transformsDisabled = false,
   readOnly = false,
   children,
 }: OpeninaryProviderProps) {
@@ -64,10 +60,9 @@ export function OpeninaryProvider({
         fetchImpl ??
         ((input, init) =>
           globalThis.fetch(input, { credentials: "include", ...init })),
-      transformsDisabled,
       readOnly,
     }),
-    [apiBaseUrl, transformBaseUrl, fetchImpl, transformsDisabled, readOnly],
+    [apiBaseUrl, transformBaseUrl, fetchImpl, readOnly],
   );
 
   return (

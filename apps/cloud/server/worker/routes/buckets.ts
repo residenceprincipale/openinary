@@ -1,16 +1,31 @@
-// DELETE /buckets/:bucketId. Not an oRPC procedure like the rest of bucket
-// CRUD because the sweep needs the R2 binding, which the routers can't name
-// (see bindings.ts).
+// DELETE /buckets/:bucketId, and a bucket's stats and cache: the bucket CRUD
+// still on REST (apps/cloud/web calls it by URL), because it needs the real R2
+// binding the oRPC routers don't type. The teardown itself is lib/teardown.ts.
 
-import { tenantRootFor } from "../../shared/tenant.js";
-import { deleteTenant } from "../assets.js";
-import { can, resolveAccount } from "../lib/account.js";
-import { deleteBucketKeys } from "../lib/api-keys.js";
+import { can } from "../../shared/permissions.js";
 import { auth } from "../lib/auth.js";
-import { deleteBucket, listBuckets } from "../lib/bucket.js";
+import { identityOfSession } from "../lib/identity.js";
+import { clearCacheStats, listBuckets, setStorageStats } from "../lib/bucket.js";
+import { mediaBucketFor } from "../lib/external-media.js";
 import { meterFor } from "../lib/meter.js";
-import { forgetBuckets } from "../owner-cache.js";
-import type { App } from "./tenant.js";
+import { deleteBucketEverywhere } from "../lib/teardown.js";
+import * as r2 from "../r2-storage.js";
+import { tenantRootFor } from "../../shared/tenant.js";
+import type { App, Ctx } from "./tenant.js";
+
+/**
+ * The signed-in account and one of its buckets, from the path. Any role may
+ * measure or clear a cache, as on /storage for the active bucket.
+ */
+async function ownBucket(c: Ctx) {
+  const session = await auth.api.getSession({ headers: c.req.raw.headers });
+  if (!session?.user) return c.json({ error: "Unauthorized" }, 401);
+  const { accountId } = await identityOfSession(session);
+  const bucketId = c.req.param("bucketId") ?? "";
+  if (!(await listBuckets(accountId)).some((b) => b.id === bucketId))
+    return c.json({ error: "Not found", message: "Bucket not found" }, 404);
+  return { accountId, bucketId, root: tenantRootFor(accountId, bucketId) };
+}
 
 export function bucketRoutes(app: App): void {
   /**
@@ -23,7 +38,7 @@ export function bucketRoutes(app: App): void {
   app.delete("/buckets/:bucketId", async (c) => {
     const session = await auth.api.getSession({ headers: c.req.raw.headers });
     if (!session?.user) return c.json({ error: "Unauthorized" }, 401);
-    const account = await resolveAccount(session);
+    const account = await identityOfSession(session);
     if (!can(account.role, "bucket.manage"))
       return c.json({ error: "Forbidden" }, 403);
     const userId = account.accountId;
@@ -38,30 +53,32 @@ export function bucketRoutes(app: App): void {
         400,
       );
 
-    const bytes = await deleteTenant(
-      c.env.MEDIA_BUCKET,
-      tenantRootFor(userId, bucketId),
-    );
-
-    // Keys pinned to this bucket would otherwise keep authenticating while
-    // writing into a prefix nothing can read back. Every key on the account,
-    // whoever on the team minted it.
-    await deleteBucketKeys(userId, bucketId);
-
-    await deleteBucket(userId, bucketId);
-    const meter = meterFor(c.env.USAGE_METER, userId);
-    // The meter first, so its next flush can't write the bucket back into
-    // the owner cache right after it was dropped.
-    await meter.forgetBucket(bucketId);
-    await forgetBuckets(c.env.BUCKET_OWNERS, [bucketId]);
+    const bytes = await deleteBucketEverywhere(c.env, userId, bucketId);
     c.executionCtx.waitUntil(
-      meter.trackStorage(
-        -bytes,
-        account.memberId
-          ? {}
-          : { name: session.user.name, email: session.user.email },
-      ),
+      meterFor(c.env.USAGE_METER, userId).trackStorage(-bytes, account.customerData),
     );
+    return c.body(null, 204);
+  });
+
+  /** POST /storage/stats/recalculate, for any of the account's buckets. */
+  app.post("/buckets/:bucketId/stats/recalculate", async (c) => {
+    const own = await ownBucket(c);
+    if (own instanceof Response) return own;
+    const media = await mediaBucketFor(c.env, own.accountId, own.bucketId);
+    const stats = {
+      storage: r2.footprint(await r2.listOriginals(media, own.root)),
+      cache: r2.footprint(await r2.listCacheForTenant(media, own.root)),
+    };
+    return c.json({ ...stats, updatedAt: await setStorageStats(own.bucketId, stats) });
+  });
+
+  /** POST /storage/cache/clear, for any of the account's buckets. */
+  app.post("/buckets/:bucketId/cache/clear", async (c) => {
+    const own = await ownBucket(c);
+    if (own instanceof Response) return own;
+    const media = await mediaBucketFor(c.env, own.accountId, own.bucketId);
+    await r2.deleteCacheForTenant(media, own.root);
+    await clearCacheStats(own.bucketId);
     return c.body(null, 204);
   });
 }

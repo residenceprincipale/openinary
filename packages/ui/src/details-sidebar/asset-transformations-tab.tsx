@@ -1,10 +1,16 @@
 "use client";
 
+import {
+  CROP_MODES,
+  GRAVITIES,
+  type IMAGE_OUTPUT_FORMATS,
+  type VIDEO_OUTPUT_FORMATS,
+} from "@openinary/core/url";
 import { RotateCcw } from "lucide-react";
 import { type CSSProperties, type ReactNode, useState } from "react";
 import { cn, encodePath, toAbsoluteUrl } from "../lib/utils";
 import { useOpeninary } from "../provider/openinary-provider";
-import type { MediaFile } from "../types";
+import type { MediaFile, MediaType } from "../types";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { Label } from "../ui/label";
@@ -18,24 +24,25 @@ import {
 import { CopyButton, DeliveryUrl, DetailsCard } from "./delivery-url";
 
 type Params = Partial<Record<"w" | "h" | "c" | "g" | "r" | "q" | "f", string>>;
-type TransformableType = "image" | "video";
 
-// Mirrors the registries in packages/core/src/utils/{image,video}/param-registry.ts.
-const OPTIONS: Record<TransformableType, { c: string[]; g: string[]; f: string[] }> = {
+type ImageOutput = (typeof IMAGE_OUTPUT_FORMATS)[number] | "auto";
+type VideoOutput = (typeof VIDEO_OUTPUT_FORMATS)[number];
+
+// The format pickers offer a curated subset, in this order.
+const OPTIONS: Record<MediaType, { c: readonly string[]; g: readonly string[]; f: readonly string[] }> = {
   image: {
-    c: ["fill", "fit", "scale", "crop", "pad"],
-    g: ["center", "north", "south", "east", "west", "face", "auto"],
-    f: ["auto", "avif", "webp", "jpeg", "png"],
+    c: CROP_MODES,
+    g: GRAVITIES,
+    f: ["auto", "avif", "webp", "jpeg", "png"] satisfies ImageOutput[],
   },
   video: {
-    c: ["fill", "fit", "scale", "crop", "pad"],
-    g: ["center", "north", "south", "east", "west", "auto"],
-    // Audio formats extract the soundtrack instead of encoding a video.
-    f: ["mp4", "webm", "mov", "mp3", "m4a", "wav"],
+    c: CROP_MODES,
+    g: GRAVITIES.filter((gravity) => gravity !== "face"),
+    f: ["mp4", "webm", "mov"] satisfies VideoOutput[],
   },
 };
 
-const PRESETS: Record<TransformableType, { label: string; params: Params }[]> = {
+const PRESETS: Record<MediaType, { label: string; params: Params }[]> = {
   image: [
     { label: "Thumbnail", params: { w: "300", h: "300", c: "fill" } },
     { label: "Banner 16:9", params: { w: "1600", h: "900", c: "fill" } },
@@ -71,16 +78,11 @@ export function AssetTransformationsTab({
   transformBaseUrl: string | null;
 }) {
   const { apiBaseUrl } = useOpeninary();
-  const type: TransformableType = asset.type === "image" ? "image" : "video";
-  const [params, setParams] = useState<Params>(PRESETS[type][0].params);
+  const [params, setParams] = useState<Params>(PRESETS[asset.type][0].params);
   const set = (key: keyof Params) => (value: string) =>
     setParams((current) => ({ ...current, [key]: value }));
 
-  const options = OPTIONS[type];
-  const audioOutput =
-    type === "video" &&
-    !!params.f &&
-    ["mp3", "m4a", "aac", "ogg", "wav", "flac"].includes(params.f);
+  const options = OPTIONS[asset.type];
   const segment = serialize(params);
   const path = encodePath(asset.path);
   const url =
@@ -98,7 +100,7 @@ export function AssetTransformationsTab({
     <div className="space-y-3">
       <DetailsCard title="Presets">
         <div className="flex flex-wrap gap-1.5">
-          {PRESETS[type].map((preset) => {
+          {PRESETS[asset.type].map((preset) => {
             const active = same(params, preset.params);
             return (
               <button
@@ -159,12 +161,12 @@ export function AssetTransformationsTab({
               placeholder={options.f[0]}
             />
           </Field>
-          <Field label={audioOutput ? "Bitrate (kbps)" : "Quality"}>
+          <Field label="Quality">
             <Input
               type="number"
               min={1}
-              max={audioOutput ? 320 : 100}
-              placeholder={audioOutput ? "128" : type === "image" ? "80" : "Auto"}
+              max={100}
+              placeholder={asset.type === "image" ? "80" : "Auto"}
               className="h-8"
               value={params.q ?? ""}
               onChange={(event) => set("q")(event.target.value)}
@@ -172,12 +174,7 @@ export function AssetTransformationsTab({
           </Field>
         </div>
 
-        <PreviewFrame
-          asset={asset}
-          src={audioOutput ? url : original}
-          audio={audioOutput}
-          params={params}
-        />
+        <PreviewFrame asset={asset} src={original} params={params} />
 
         <DeliveryUrl url={url} path={path} params={segment || undefined} />
 
@@ -209,7 +206,7 @@ function Choice({
   placeholder,
 }: {
   value?: string;
-  options: string[];
+  options: readonly string[];
   onChange: (value: string) => void;
   placeholder: string;
 }) {
@@ -255,13 +252,10 @@ const FRAME_HEIGHT = 176; // h-44
 function PreviewFrame({
   asset,
   src,
-  audio,
   params,
 }: {
   asset: MediaFile;
   src: string;
-  /** The URL returns an audio track extracted from a video. */
-  audio?: boolean;
   params: Params;
 }) {
   const width = Number(params.w) || 0;
@@ -279,11 +273,8 @@ function PreviewFrame({
     objectFit: ratio ? (FIT[params.c ?? "fill"] ?? "cover") : "contain",
     objectPosition: POSITION[params.g ?? ""] ?? "center",
   };
-  const media = audio ? (
-    <div className="flex size-full items-center bg-ds-field px-4">
-      <audio src={src} controls className="w-full" />
-    </div>
-  ) : asset.type === "image" ? (
+  const media =
+    asset.type === "image" ? (
       // biome-ignore lint/performance/noImgElement: a plain preview of the original
       <img src={src} alt={`${asset.name}, transformed`} className="size-full" style={style} />
     ) : (

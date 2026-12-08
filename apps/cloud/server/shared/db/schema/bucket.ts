@@ -27,12 +27,16 @@ export const bucket = pgTable("bucket", {
   userId: text("user_id").notNull(),
   name: text("name").notNull(),
   active: boolean("active").notNull().default(false),
+  // The workspace's default bucket, shared by everyone on it (members land
+  // there). None marked: the oldest one is (worker/lib/bucket.ts).
+  isDefault: boolean("is_default").notNull().default(false),
   createdAt: timestamp("created_at").notNull().defaultNow(),
   // Cached storage/cache footprint for this bucket alone - "cache/" has no
   // per-tenant R2 prefix (see r2-storage.ts's listCacheForTenant), so
   // recomputing this on every /storage/stats read would mean scanning the
-  // entire cache/ directory across all tenants. Populated only by the
-  // explicit POST /storage/stats/recalculate and cache/clear routes.
+  // entire cache/ directory across all tenants. Populated by the explicit
+  // POST /storage/stats/recalculate and cache/clear routes, and (originals
+  // only) by the admin panel's GET /admin/storage when a snapshot is stale.
   storageBytes: bigint("storage_bytes", { mode: "number" })
     .notNull()
     .default(0),
@@ -40,4 +44,43 @@ export const bucket = pgTable("bucket", {
   cacheBytes: bigint("cache_bytes", { mode: "number" }).notNull().default(0),
   cacheFileCount: integer("cache_file_count").notNull().default(0),
   statsUpdatedAt: timestamp("stats_updated_at"),
+  // "managed": originals under our R2 prefix. "external": originals in the
+  // customer's own S3-compatible bucket, reached with the columns below;
+  // derivatives stay in our R2 cache/ either way (worker/lib/external-bucket.ts).
+  storage: text("storage").notNull().default("managed"),
+  provider: text("provider"),
+  endpoint: text("endpoint"),
+  region: text("region"),
+  bucketName: text("bucket_name"),
+  prefix: text("prefix"),
+  accessKeyId: text("access_key_id"),
+  /** AES-GCM sealed (shared/bucket-secrets.ts), never the key itself. */
+  secretEnc: text("secret_enc"),
+  /** A bucketEnvironment of the same account, or null. Not an FK, as above. */
+  environmentId: text("environment_id"),
 });
+
+/**
+ * A label an account files its buckets under ("Production", "Archive"), with
+ * one of ENVIRONMENT_COLORS. Purely for the dashboard: nothing is served or
+ * billed differently. Deleting one leaves its buckets without an environment
+ * (worker/lib/environment.ts).
+ */
+export const bucketEnvironment = pgTable("bucket_environment", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").notNull(),
+  name: text("name").notNull(),
+  color: text("color").notNull().default("blue"),
+  createdAt: timestamp("created_at").notNull().defaultNow(),
+});
+
+export const ENVIRONMENT_COLORS = [
+  "blue",
+  "green",
+  "amber",
+  "red",
+  "violet",
+  "pink",
+  "cyan",
+  "grey",
+] as const;

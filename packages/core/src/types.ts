@@ -1,24 +1,12 @@
 import type { CacheKeyFn } from "./url/cache-key";
+import type { CROP_MODES, GRAVITIES } from "./url/grammar";
+import type { AUDIO_OUTPUT_FORMATS, IMAGE_OUTPUT_FORMATS, VIDEO_OUTPUT_FORMATS } from "./url/media-types";
 
-export type CropMode = "fill" | "fit" | "scale" | "crop" | "pad";
-export type GravityMode =
-  | "center"
-  | "north"
-  | "south"
-  | "east"
-  | "west"
-  | "face"
-  | "auto";
-export type ImageFormat =
-  | "avif"
-  | "webp"
-  | "jpeg"
-  | "jpg"
-  | "png"
-  | "gif"
-  | "auto";
-export type VideoFormat = "mp4" | "mov" | "webm";
-export type AudioFormat = "mp3" | "wav" | "ogg" | "flac" | "aac" | "m4a";
+export type CropMode = (typeof CROP_MODES)[number];
+export type GravityMode = (typeof GRAVITIES)[number];
+export type ImageFormat = (typeof IMAGE_OUTPUT_FORMATS)[number] | "auto";
+export type VideoFormat = (typeof VIDEO_OUTPUT_FORMATS)[number];
+export type AudioFormat = (typeof AUDIO_OUTPUT_FORMATS)[number];
 export enum FullGravityMode {
   NORTH = "north",
   NORTHEAST = "northeast",
@@ -116,7 +104,6 @@ export type CombindedTransformParams = ImageTransformParams &
   };
 
 export interface StorageConfig {
-  provider?: string; // Optional, for backward compatibility only
   region: string;
   accessKeyId: string;
   secretAccessKey: string;
@@ -133,12 +120,19 @@ export interface StorageConfig {
    * /t/photos/2024/sunset.jpg without moving a single object.
    */
   prefix?: string;
+  /** Optional private local file for aggregate stats; unset keeps S3 persistence. */
+  statsPath?: string;
   /** How derivative keys are derived. Defaults to sortedKey. */
   keyFor?: CacheKeyFn;
 }
 
 /** HTTP client tuning for the storage backend. All fields optional; timeouts of 0/undefined mean "disabled". */
 export interface StorageClientOptions {
+  /**
+   * DNS lookup for the provider's host, as https.Agent takes it. Lets a host
+   * serving customer-supplied endpoints refuse ones resolving inward.
+   */
+  lookup?: import("net").LookupFunction;
   maxSockets?: number;
   connectionTimeout?: number;
   requestTimeout?: number;
@@ -149,23 +143,6 @@ export interface CacheEntry {
   exists: boolean;
   timestamp: number;
   etag?: string;
-}
-
-export interface CacheStats {
-  requests: Map<
-    string,
-    { count: number; lastAccess: number; totalSize: number }
-  >;
-  totalCacheSize: number;
-  maxCacheSize: number;
-}
-
-export interface ImageAnalysis {
-  hasText: boolean;
-  hasSharpEdges: boolean;
-  isPhotographic: boolean;
-  dominantColors: number;
-  complexity: number;
 }
 
 export interface OptimizationResult {

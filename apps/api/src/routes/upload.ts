@@ -1,12 +1,13 @@
 import { Context, Hono } from "hono";
 import {
   invalidateListingCache,
+  originalChanged,
   getUniqueFilePath,
   cleanStorageKey,
   parseParams,
   THUMBNAIL_PRIORITY,
   TRANSFORMATION_PRIORITY,
-  generateUploadSignature,
+  TransformService,
   stripUrlHostile,
   validateUploadFileType,
   validateUploadContent,
@@ -14,14 +15,21 @@ import {
   getBucketStats,
   logger,
   serializeError,
-  type RouteDeps,
-} from "@openinary/core/light";
+} from "@openinary/core";
 import fs from "fs";
 import path from "path";
-import type { TransformService } from "@openinary/core";
-import { presignedOrApiKeyAuth } from "../middleware/presigned-upload-auth";
+import {
+  type ForwardPresigned,
+  presignedOrApiKeyAuth,
+  presignedSignature,
+  signedScope,
+} from "../middleware/presigned-upload-auth";
 import { requirePermission } from "../middleware/auth";
+import type { MediaDeps } from "../media-app";
+import { transformsDisabled } from "../config/mode";
+import { generateUploadSignature } from "../utils/signature";
 import heicConvert from "heic-convert";
+import { isSignableFolder, uploadSignExpires } from "@openinary/core/url";
 
 const MAX_FILE_SIZE =
   (parseInt(process.env.MAX_FILE_SIZE_MB ?? "50", 10) || 50) * 1024 * 1024;
@@ -29,9 +37,6 @@ const MAX_FILE_SIZE =
 const STORAGE_LIMIT =
   (parseInt(process.env.STORAGE_LIMIT_MB ?? "0", 10) || 0) * 1024 * 1024;
 const MAX_PREWARM_TRANSFORMATIONS = 20;
-
-const DEFAULT_PRESIGN_EXPIRES_IN = 5 * 60; // 5 minutes
-const MAX_PRESIGN_EXPIRES_IN = 60 * 60; // 1 hour
 
 interface UploadResult {
   filename: string;
@@ -142,31 +147,22 @@ function parsePrewarmTransformations(formData: FormData): string[] {
 }
 
 export function createUploadRoute(
-  deps: RouteDeps,
-  options: {
-    /** Undefined when DISABLE_TRANSFORMS is on. */
-    transformService?: TransformService;
-    /** Loads the transform runtime on first prewarm (keeps sharp out of idle). */
-    getTransformService?: () => Promise<TransformService>;
-    transformsEnabled?: boolean;
-  } = {},
+  deps: MediaDeps,
+  urlPrefix = "",
+  forwardPresigned?: ForwardPresigned,
 ) {
   const { storage, apiSecret, paths, access } = deps;
-  const transformsEnabled = options.transformsEnabled ?? true;
-
-  async function ensureTransforms(): Promise<TransformService | null> {
-    if (!transformsEnabled) return null;
-    if (options.transformService) return options.transformService;
-    return (await options.getTransformService?.()) ?? null;
-  }
-  // Bare /t/<path> streams originals, so it exists even without transforms
-  // only when the raw root route is mounted. There the URL is /<path>.
+  const videoJobQueue = deps.queue;
+  const transformsEnabled = !transformsDisabled();
+  const transformService = transformsEnabled
+    ? new TransformService(storage, videoJobQueue, paths, urlPrefix, deps.defaults)
+    : null;
   const deliveryUrl = (filePath: string) =>
-    transformsEnabled ? `/t/${filePath}` : `/${filePath}`;
+    transformsEnabled ? `${urlPrefix}/t/${filePath}` : `${urlPrefix}/${filePath}`;
   const upload = new Hono();
 
-  const writeDenied = (c: Context, folder: string) => {
-    if (!access || access.canWrite(c, folder)) return null;
+  const writeDenied = async (c: Context, folder: string) => {
+    if (!access || (await access.canWrite(c, folder))) return null;
     return c.json(
       { success: false, error: "Insufficient permissions for that folder" },
       403,
@@ -196,30 +192,26 @@ export function createUploadRoute(
     filePath: string,
     transformations: string[],
   ): Promise<{ prewarmedUrls: string[]; prewarmErrors: string[] }> {
-    const transformService = await ensureTransforms();
     if (!transformService) return { prewarmedUrls: [], prewarmErrors: [] };
 
     const prewarmedUrls: string[] = [];
     const prewarmErrors: string[] = [];
 
     for (const transformSegment of transformations) {
-      const transformPath = `/t/${transformSegment}/${filePath}`;
-
       try {
         const result = await transformService.transform({
-          path: transformPath,
+          transform: transformSegment,
+          filePath,
           userAgent: c.req.header("User-Agent") ?? "",
           acceptHeader: c.req.header("Accept"),
         });
 
-        if (result.status && result.status >= 400) {
-          // prewarm only runs for images, which are always buffered (never streamed)
-          const message = (result.buffer?.toString() ?? "").replace(/^Processing failed:\s*/i, "");
-          prewarmErrors.push(`${transformSegment}: ${message}`);
+        if (result.kind === "error") {
+          prewarmErrors.push(`${transformSegment}: ${result.message}`);
           continue;
         }
 
-        prewarmedUrls.push(transformPath);
+        prewarmedUrls.push(`/t/${transformSegment}/${filePath}`);
       } catch (error) {
         prewarmErrors.push(
           `${transformSegment}: ${error instanceof Error ? error.message : "Unknown prewarm error"}`,
@@ -266,10 +258,7 @@ export function createUploadRoute(
     const queuedTransformationUrls: string[] = [];
     const queueErrors: string[] = [];
 
-    // Loading the runtime also swaps deps.queue from its stub to the real one.
-    if (!(await ensureTransforms())) {
-      return { queuedTransformationUrls, queueErrors };
-    }
+    if (!transformsEnabled) return { queuedTransformationUrls, queueErrors };
 
     for (const transformSegment of transformations) {
       const transformPath = `/t/${transformSegment}/${filePath}`;
@@ -287,7 +276,11 @@ export function createUploadRoute(
         : TRANSFORMATION_PRIORITY;
 
       try {
-        const jobId = deps.queue.enqueueTransform(filePath, params, priority);
+        const jobId = await videoJobQueue.enqueueTransform(
+          filePath,
+          params,
+          priority,
+        );
 
         queuedTransformationUrls.push(transformPath);
         logger.info(
@@ -363,28 +356,25 @@ export function createUploadRoute(
       );
     }
 
-    let body: { folder?: string; expiresIn?: number } = {};
+    let body: { folder?: unknown; expiresIn?: unknown } = {};
     try {
       body = await c.req.json();
     } catch {
     }
 
     const folder = typeof body.folder === "string" ? body.folder : "";
-
-    const denied = writeDenied(c, folder);
+    if (!isSignableFolder(folder)) {
+      return c.json({ success: false, error: "Invalid folder" }, 400);
+    }
+    const denied = await writeDenied(c, folder);
     if (denied) return denied;
+    const expires = uploadSignExpires(body.expiresIn);
 
-    const requestedExpiresIn =
-      typeof body.expiresIn === "number" && Number.isFinite(body.expiresIn)
-        ? body.expiresIn
-        : DEFAULT_PRESIGN_EXPIRES_IN;
-    const expiresIn = Math.min(
-      Math.max(requestedExpiresIn, 1),
-      MAX_PRESIGN_EXPIRES_IN,
+    // Bound to this bucket too: a signature minted here can't upload to another.
+    const signature = presignedSignature(
+      urlPrefix,
+      generateUploadSignature(signedScope(urlPrefix, folder), expires, apiSecret),
     );
-    const expires = Math.floor(Date.now() / 1000) + expiresIn;
-
-    const signature = generateUploadSignature(folder, expires, apiSecret);
 
     return c.json({
       success: true,
@@ -394,10 +384,7 @@ export function createUploadRoute(
     });
   });
 
-  /**
-   * POST /upload - Upload single or multiple files
-   */
-  upload.post("/", presignedOrApiKeyAuth(apiSecret), requirePermission("media:write"), async (c) => {
+  upload.post("/", presignedOrApiKeyAuth(apiSecret, urlPrefix, forwardPresigned), requirePermission("media:write"), async (c) => {
     try {
       const formData = await c.req.formData();
       const uploadFolder = formData.get("folder") as string | null;
@@ -427,7 +414,7 @@ export function createUploadRoute(
 
       // Presigned uploads carry no user: the signature was minted by a
       // caller /upload/sign already checked.
-      const denied = writeDenied(c, (uploadFolder || "").replace(/^\/+|\/+$/g, ""));
+      const denied = await writeDenied(c, (uploadFolder || "").replace(/^\/+|\/+$/g, ""));
       if (denied) return denied;
 
       if (STORAGE_LIMIT > 0) {
@@ -461,7 +448,6 @@ export function createUploadRoute(
           continue;
         }
 
-        // Get relative path if available (for folder uploads), otherwise use filename
         const customName = customNames[i] as string | undefined;
         const rawPath =
           (uploadFolder || "") +
@@ -519,147 +505,71 @@ export function createUploadRoute(
             fileName: normalizedFileName,
           } = await normalizeUploadFormat(buffer, mimeType, rawSanitizedPath);
 
-          let finalPath = normalizedPath;
-
+          const finalPath = await getUniqueFilePath(normalizedPath, async (p) =>
+            storage ? storage.existsOriginal(p) : localFileExists(p),
+          );
           if (storage) {
-            finalPath = await getUniqueFilePath(normalizedPath, async (p) =>
-              storage.existsOriginal(p),
-            );
-          } else {
-            finalPath = await getUniqueFilePath(
-              normalizedPath,
-              localFileExists,
-            );
-          }
-
-          if (storage) {
-            const url = await storage.uploadOriginal(
-              finalPath,
-              normalizedBuffer,
-              normalizedContentType,
-            );
-            invalidateListingCache();
-            logger.info(
-              { originalPath: rawSanitizedPath, finalPath, url },
-              "Uploaded to cloud",
-            );
-
-            const uploadResult: UploadResult = {
-              filename: normalizedFileName,
-              path: finalPath,
-              size: normalizedBuffer.length,
-              url: deliveryUrl(finalPath),
-            };
-
-            if (
-              normalizedContentType.startsWith("image/") &&
-              prewarmTransformations.length > 0
-            ) {
-              const prewarmResult = await prewarmImageTransformations(
-                c,
-                finalPath,
-                prewarmTransformations,
-              );
-              if (prewarmResult.prewarmedUrls.length > 0) {
-                uploadResult.prewarmedUrls = prewarmResult.prewarmedUrls;
-              }
-              if (prewarmResult.prewarmErrors.length > 0) {
-                uploadResult.prewarmErrors = prewarmResult.prewarmErrors;
-              }
-
-              logger.info(
-                {
-                  finalPath,
-                  requested: prewarmTransformations.length,
-                  prewarmed: prewarmResult.prewarmedUrls.length,
-                  failed: prewarmResult.prewarmErrors.length,
-                },
-                "Image transformation prewarm finished",
-              );
-            }
-
-            // Video variants, including thumbnails, are only generated when the
-            // upload explicitly asks for them via `transformations`
-            if (
-              normalizedContentType.startsWith("video/") &&
-              prewarmTransformations.length > 0
-            ) {
-              const queueResult = await queueVideoTransformations(
-                finalPath,
-                prewarmTransformations,
-              );
-              if (queueResult.queuedTransformationUrls.length > 0) {
-                uploadResult.queuedTransformationUrls =
-                  queueResult.queuedTransformationUrls;
-              }
-              if (queueResult.queueErrors.length > 0) {
-                uploadResult.queueErrors = queueResult.queueErrors;
-              }
-            }
-
-            successfulUploads.push(uploadResult);
+            await storage.uploadOriginal(finalPath, normalizedBuffer, normalizedContentType);
           } else {
             await saveFileLocally(finalPath, normalizedBuffer);
-            logger.info(
-              { originalPath: rawSanitizedPath, finalPath },
-              "Saved locally",
-            );
-
-            const uploadResult: UploadResult = {
-              filename: normalizedFileName,
-              path: finalPath,
-              size: normalizedBuffer.length,
-              url: deliveryUrl(finalPath),
-            };
-
-            if (
-              normalizedContentType.startsWith("image/") &&
-              prewarmTransformations.length > 0
-            ) {
-              const prewarmResult = await prewarmImageTransformations(
-                c,
-                finalPath,
-                prewarmTransformations,
-              );
-              if (prewarmResult.prewarmedUrls.length > 0) {
-                uploadResult.prewarmedUrls = prewarmResult.prewarmedUrls;
-              }
-              if (prewarmResult.prewarmErrors.length > 0) {
-                uploadResult.prewarmErrors = prewarmResult.prewarmErrors;
-              }
-
-              logger.info(
-                {
-                  finalPath,
-                  requested: prewarmTransformations.length,
-                  prewarmed: prewarmResult.prewarmedUrls.length,
-                  failed: prewarmResult.prewarmErrors.length,
-                },
-                "Image transformation prewarm finished",
-              );
-            }
-
-            // Video variants, including thumbnails, are only generated when the
-            // upload explicitly asks for them via `transformations`
-            if (
-              normalizedContentType.startsWith("video/") &&
-              prewarmTransformations.length > 0
-            ) {
-              const queueResult = await queueVideoTransformations(
-                finalPath,
-                prewarmTransformations,
-              );
-              if (queueResult.queuedTransformationUrls.length > 0) {
-                uploadResult.queuedTransformationUrls =
-                  queueResult.queuedTransformationUrls;
-              }
-              if (queueResult.queueErrors.length > 0) {
-                uploadResult.queueErrors = queueResult.queueErrors;
-              }
-            }
-
-            successfulUploads.push(uploadResult);
           }
+          await originalChanged(storage, paths.cache, finalPath);
+          logger.info({ originalPath: rawSanitizedPath, finalPath }, "Uploaded");
+
+          const uploadResult: UploadResult = {
+            filename: normalizedFileName,
+            path: finalPath,
+            size: normalizedBuffer.length,
+            url: deliveryUrl(finalPath),
+          };
+
+          if (
+            normalizedContentType.startsWith("image/") &&
+            prewarmTransformations.length > 0
+          ) {
+            const prewarmResult = await prewarmImageTransformations(
+              c,
+              finalPath,
+              prewarmTransformations,
+            );
+            if (prewarmResult.prewarmedUrls.length > 0) {
+              uploadResult.prewarmedUrls = prewarmResult.prewarmedUrls;
+            }
+            if (prewarmResult.prewarmErrors.length > 0) {
+              uploadResult.prewarmErrors = prewarmResult.prewarmErrors;
+            }
+
+            logger.info(
+              {
+                finalPath,
+                requested: prewarmTransformations.length,
+                prewarmed: prewarmResult.prewarmedUrls.length,
+                failed: prewarmResult.prewarmErrors.length,
+              },
+              "Image transformation prewarm finished",
+            );
+          }
+
+          // Video variants, including thumbnails, are only generated when the
+          // upload explicitly asks for them via `transformations`
+          if (
+            normalizedContentType.startsWith("video/") &&
+            prewarmTransformations.length > 0
+          ) {
+            const queueResult = await queueVideoTransformations(
+              finalPath,
+              prewarmTransformations,
+            );
+            if (queueResult.queuedTransformationUrls.length > 0) {
+              uploadResult.queuedTransformationUrls =
+                queueResult.queuedTransformationUrls;
+            }
+            if (queueResult.queueErrors.length > 0) {
+              uploadResult.queueErrors = queueResult.queueErrors;
+            }
+          }
+
+          successfulUploads.push(uploadResult);
         } catch (error) {
           logger.error(
             { error: serializeError(error), originalPath: rawSanitizedPath },
@@ -710,9 +620,6 @@ export function createUploadRoute(
     }
   });
 
-  /**
-   * POST /upload/createfolder - create folder
-   */
   upload.post("/createfolder", async (c) => {
     try {
       const formData = await c.req.formData();
@@ -744,7 +651,7 @@ export function createUploadRoute(
         );
       }
 
-      const denied = writeDenied(c, rawSanitizedPath);
+      const denied = await writeDenied(c, rawSanitizedPath);
       if (denied) return denied;
 
       if (storage) {
@@ -763,7 +670,7 @@ export function createUploadRoute(
         }
 
         await storage.createFolder(rawSanitizedPath);
-        invalidateListingCache();
+        invalidateListingCache(storage);
         logger.info({ folder: rawSanitizedPath }, "Folder marker created");
 
         return c.json(

@@ -2,10 +2,12 @@ type ListedObject = { key: string; size?: number; lastModified?: Date };
 
 const LISTING_CACHE_TTL = 60 * 1000;
 
-// Module-level singleton: storage.ts and upload.ts each create their own
-// CloudStorage instance, so the shared listing cache cannot live on the class
-let entry: { promise: Promise<ListedObject[]>; timestamp: number } | null =
-  null;
+type Entry = { promise: Promise<ListedObject[]>; timestamp: number };
+
+// Keyed by `owner`, the bucket's storage client: one process serves several
+// buckets.
+const entries = new Map<object, Entry>();
+const SHARED = {};
 
 /**
  * Returns the cached full bucket listing, fetching it at most once per TTL.
@@ -14,26 +16,25 @@ let entry: { promise: Promise<ListedObject[]>; timestamp: number } | null =
  */
 export function getCachedFullListing(
   fetcher: () => Promise<ListedObject[]>,
+  owner: object = SHARED,
 ): Promise<ListedObject[]> {
+  const entry = entries.get(owner);
   if (entry && Date.now() - entry.timestamp < LISTING_CACHE_TTL) {
     return entry.promise;
   }
 
-  const current: { promise: Promise<ListedObject[]>; timestamp: number } = {
-    promise: fetcher(),
-    timestamp: Date.now(),
-  };
-  entry = current;
+  const current: Entry = { promise: fetcher(), timestamp: Date.now() };
+  entries.set(owner, current);
 
   current.promise.catch(() => {
-    if (entry === current) {
-      entry = null;
-    }
+    if (entries.get(owner) === current) entries.delete(owner);
   });
 
   return current.promise;
 }
 
-export function invalidateListingCache(): void {
-  entry = null;
+/** Drops `owner`'s listing, or every bucket's when no owner is given. */
+export function invalidateListingCache(owner?: object): void {
+  if (owner) entries.delete(owner);
+  else entries.clear();
 }

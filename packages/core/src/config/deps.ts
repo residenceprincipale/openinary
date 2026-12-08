@@ -11,9 +11,9 @@ export interface StorageAccess {
    * nothing. Ancestors of a visible path are still listed so a shared folder
    * stays reachable.
    */
-  visiblePaths(c: Context): string[] | null;
+  visiblePaths(c: Context): Promise<string[] | null>;
   /** True when the caller may create, rename or delete at `path`. */
-  canWrite(c: Context, path: string): boolean;
+  canWrite(c: Context, path: string): Promise<boolean>;
 }
 
 /** What every route factory is built from. */
@@ -21,8 +21,6 @@ export interface RouteDeps {
   storage: CloudStorage | null;
   queue: VideoJobQueue;
   paths: EnginePaths;
-  /** Signs /authenticated URLs; that route answers 500 without it. */
-  apiSecret?: string;
   /**
    * Honour the x-openinary-source-url header on /t. Only for instances whose
    * transform route is not public and whose every caller is trusted.

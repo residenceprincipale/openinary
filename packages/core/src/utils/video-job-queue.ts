@@ -1,13 +1,9 @@
 import { EventEmitter } from "events";
 import path from "path";
 import type { CloudStorage } from "./storage/index";
-import logger from "./logger";
+import logger, { serializeError } from "./logger";
 import { VideoWorker } from "./video/video-worker";
-import type {
-  VideoJob as DBVideoJob,
-  JobStatus,
-  VideoJobStore,
-} from "./video/queue-store";
+import type { VideoJobRecord, VideoJobStore } from "./video/queue-store";
 import {
   detectVideoSettings,
   TRANSFORMATION_PRIORITY,
@@ -31,34 +27,6 @@ import {
 // each video once. Bounded: oldest entries go first.
 const MAX_PROBED_DURATIONS = 200;
 
-export type { JobStatus };
-
-export interface VideoJob {
-  id: string;
-  filePath: string;
-  params: CombindedTransformParams;
-  cachePath: string;
-  status: JobStatus;
-  progress?: number;
-  error?: string;
-  startedAt?: Date;
-  completedAt?: Date;
-}
-
-function convertDBJob(dbJob: DBVideoJob): VideoJob {
-  return {
-    id: dbJob.id,
-    filePath: dbJob.file_path,
-    params: JSON.parse(dbJob.params_json),
-    cachePath: dbJob.cache_path,
-    status: dbJob.status,
-    progress: dbJob.progress,
-    error: dbJob.error || undefined,
-    startedAt: dbJob.started_at ? new Date(dbJob.started_at) : undefined,
-    completedAt: dbJob.completed_at ? new Date(dbJob.completed_at) : undefined,
-  };
-}
-
 const FORWARDED_EVENTS = [
   "job:created",
   "job:started",
@@ -74,6 +42,7 @@ const FORWARDED_EVENTS = [
 export class VideoJobQueue extends EventEmitter {
   private worker: VideoWorker;
   private cleanupInterval: ReturnType<typeof setInterval> | null = null;
+  private stopped = false;
   private probedDurations = new Map<string, number | null>();
 
   private paths: EnginePaths;
@@ -94,46 +63,57 @@ export class VideoJobQueue extends EventEmitter {
     const video = detectVideoSettings(config.video);
     this.videoSettings = video.settings;
     const defaults = config.defaults;
-    this.worker = new VideoWorker(storage, store, this.paths, video, () =>
+    this.worker = new VideoWorker(storage, store, this.paths, video, undefined, () =>
       typeof defaults === "function" ? defaults() : (defaults ?? {}),
     );
     for (const event of FORWARDED_EVENTS) {
-      this.worker.on(event, (job: DBVideoJob, ...rest: unknown[]) =>
-        this.emit(event, convertDBJob(job), ...rest),
+      this.worker.on(event, (job: VideoJobRecord, ...rest: unknown[]) =>
+        this.emit(event, job, ...rest),
       );
     }
   }
 
-  start(): void {
-    this.worker.start();
-    this.cleanupInterval ??= setInterval(() => this.cleanup(), 10 * 60 * 1000);
+  /**
+   * Starts the worker (after resetting orphaned jobs) and the periodic
+   * cleanup. Rejects when the store's orphan reset rejects (for the
+   * instance's store: the database can't be opened).
+   */
+  async start(): Promise<void> {
+    this.stopped = false;
+    await this.worker.start();
+    // stop() was called while the worker started: don't leave a timer behind
+    if (this.stopped) return;
+    this.cleanupInterval ??= setInterval(() => {
+      this.cleanup().catch((error) => {
+        logger.error(
+          { error: serializeError(error) },
+          "Failed to clean up old video jobs",
+        );
+      });
+    }, 10 * 60 * 1000);
     logger.info("Video job queue started");
   }
 
   /** Queues a transform of `filePath`; throws when the store cannot. */
-  enqueueTransform(
+  async enqueueTransform(
     filePath: string,
     params: VideoTransformParams,
     priority: number = TRANSFORMATION_PRIORITY,
-  ): string {
+  ): Promise<string> {
     const cachePath = derivativeCachePath(this.paths.cache, filePath, params);
-    const jobId = this.store.createJob(filePath, params, cachePath, priority);
-    const job = this.store.getJobById(jobId);
-    if (job) this.emit("job:created", convertDBJob(job));
+    const jobId = await this.store.createJob(filePath, params, cachePath, priority);
+    const job = await this.store.getJobById(jobId);
+    if (job) this.emit("job:created", job);
     return jobId;
   }
 
   /** Puts a job back to pending, e.g. completed but its output is gone. */
-  resetJob(jobId: string): void {
-    this.store.updateJobStatus(jobId, "pending", 0);
+  async resetJob(jobId: string): Promise<void> {
+    await this.store.updateJobStatus(jobId, "pending", 0);
   }
 
-  getJobByPath(
-    filePath: string,
-    params: VideoTransformParams,
-  ): VideoJob | null {
-    const dbJob = this.store.getJobByFileAndParams(filePath, params);
-    return dbJob ? convertDBJob(dbJob) : null;
+  getJobByPath(filePath: string, params: VideoTransformParams): Promise<VideoJobRecord | null> {
+    return this.store.getJobByFileAndParams(filePath, params);
   }
 
   /**
@@ -146,7 +126,7 @@ export class VideoJobQueue extends EventEmitter {
     filePath: string,
     params: CombindedTransformParams,
   ): Promise<ProcessingEstimate> {
-    const job = this.store.getJobByFileAndParams(filePath, params);
+    const job = await this.store.getJobByFileAndParams(filePath, params);
     const sourceSeconds = this.storage
       ? null
       : await this.probeDuration(path.join(this.paths.public, filePath));
@@ -157,7 +137,7 @@ export class VideoJobQueue extends EventEmitter {
     );
 
     // Same order getNextPendingJob claims in
-    const pending = this.store.getJobsByStatus("pending", 1000);
+    const pending = await this.store.getJobsByStatus("pending", 1000);
     const jobsAhead = job
       ? pending.filter(
           (other) =>
@@ -180,8 +160,8 @@ export class VideoJobQueue extends EventEmitter {
       expectedJob,
       queue: queueWait({
         jobsAhead,
-        running: this.store.countProcessingJobs(),
-        concurrency: this.worker.getStats().maxConcurrent,
+        running: await this.store.countProcessingJobs(),
+        concurrency: this.worker.getMaxConcurrent(),
         typicalJob: this.worker.getTimingStats().job,
       }),
     });
@@ -205,8 +185,8 @@ export class VideoJobQueue extends EventEmitter {
     return seconds;
   }
 
-  cleanup(): void {
-    this.store.cleanupOldJobs(this.videoSettings.cleanupHours);
+  async cleanup(): Promise<void> {
+    await this.store.cleanupOldJobs(this.videoSettings.cleanupHours);
   }
 
   getStats() {
@@ -217,7 +197,14 @@ export class VideoJobQueue extends EventEmitter {
     return this.worker.getStats();
   }
 
+  /** Stops and puts this process's running jobs back to pending (shutdown). */
+  async shutdown(): Promise<void> {
+    this.stop();
+    await this.worker.releaseInFlight();
+  }
+
   stop(): void {
+    this.stopped = true;
     this.worker.stop();
     if (this.cleanupInterval) {
       clearInterval(this.cleanupInterval);

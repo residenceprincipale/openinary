@@ -1,10 +1,10 @@
 import { Hono } from "hono";
 import { existsSync, readdirSync, statSync } from "fs";
 import { join } from "path";
-import { getBucketStats, logger, serializeError } from "@openinary/core/light";
+import { getBucketStats, logger, serializeError } from "@openinary/core";
 import { apiKeyAuth, type AuthVariables } from "../middleware/auth";
 import { getSharedStorage } from "../config/storage";
-import { enginePaths } from "../config/paths";
+import { enginePaths } from "../config/buckets";
 import { readConfig, writeConfig } from "../utils/transform-defaults";
 
 const config = new Hono<AuthVariables>();

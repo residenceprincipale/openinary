@@ -8,16 +8,31 @@
 // What stays here is what must load without better-auth: the email sender
 // and templates (tests import them under plain tsx) and the session KV hook.
 
-import type { authInstance } from "./auth-instance.js";
+import { EMAIL } from "../config.js";
+import type { createAuthInstance } from "./auth-instance.js";
 
-type Auth = typeof authInstance;
+type Auth = ReturnType<typeof createAuthInstance>;
 
-let loading: Promise<Auth> | undefined;
+let instance: Auth | undefined;
 
-/** The better-auth instance, built once per isolate on first use. */
-export function loadAuth(): Promise<Auth> {
-  loading ??= import("./auth-instance.js").then((m) => m.authInstance);
-  return loading;
+/**
+ * The better-auth instance, built once per isolate on first use. Shared only
+ * once its init ($context) has settled in the request that built it: a
+ * promise belongs to the request that created it, and if that request ends
+ * first (a client hanging up, a page navigating away), every later request
+ * awaiting it fails with "This promise was created by a request that has
+ * since ended". Caching the import promise did that once (#203); the
+ * instance's own init promise did it again, answering 500 to every signed-in
+ * call on that isolate. A request cancelled mid-init now shares nothing, and
+ * concurrent cold requests may each build one (first to finish is kept).
+ */
+export async function loadAuth(): Promise<Auth> {
+  if (instance) return instance;
+  const { createAuthInstance } = await import("./auth-instance.js");
+  const fresh = createAuthInstance();
+  await fresh.$context;
+  instance ??= fresh;
+  return instance;
 }
 
 export const auth: Pick<Auth, "api" | "handler"> = {
@@ -74,6 +89,9 @@ export function invitationEmail(input: {
  *
  * The sending domain is onboarded once, out of band:
  *   wrangler email sending enable openinary.dev
+ *
+ * Without sending credentials (local dev) the mail goes to the wrangler
+ * console instead of an inbox, which is all local dev needs.
  */
 export async function sendEmail(message: {
   to: string;
@@ -81,12 +99,16 @@ export async function sendEmail(message: {
   text: string;
   html: string;
 }) {
+  if (!EMAIL) {
+    console.log(`[auth] email to ${message.to}: ${message.subject}\n${message.text}`);
+    return;
+  }
   const res = await fetch(
-    `https://api.cloudflare.com/client/v4/accounts/${process.env.CLOUDFLARE_ACCOUNT_ID}/email/sending/send`,
+    `https://api.cloudflare.com/client/v4/accounts/${EMAIL.accountId}/email/sending/send`,
     {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${process.env.CLOUDFLARE_EMAIL_TOKEN}`,
+        Authorization: `Bearer ${EMAIL.token}`,
         "Content-Type": "application/json",
       },
       body: JSON.stringify({

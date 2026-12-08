@@ -22,10 +22,6 @@ import type { CloudStorage } from "../storage";
 import type { EnginePaths } from "../../config/paths";
 import type { VideoSettings } from "./config";
 
-// Re-export types for backward compatibility
-export * from "./types";
-export * from "./video-info";
-export type { EncodeProgress } from "./command-builder";
 
 /**
  * Image formats that ffmpeg cannot encode natively in all builds.
@@ -146,6 +142,7 @@ async function runVideoPipeline(
       context.params.overlayPath = overlay.path;
     }
 
+    // Order matters: thumbnail extraction or trimming first, auto-downscale, resize, then quality
     const builder = new VideoCommandBuilder(context, run.settings);
     await builder.apply(
       applyThumbnailExtraction,

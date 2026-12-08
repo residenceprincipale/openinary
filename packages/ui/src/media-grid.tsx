@@ -23,12 +23,8 @@ import {
   Folder,
   Link2,
   Move,
-  Music,
   Pencil,
   Plus,
-  Search,
-  Share2,
-  Replace,
   Trash2,
   Upload,
   FolderPlus,
@@ -39,6 +35,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { toast } from "sonner";
 import { Skeleton } from "skullet/react";
 import { dashboardThumbSegment } from "@openinary/core/url/dashboard-thumbs";
+import { DOCS_SITE_URL } from "@openinary/site";
 import { Button } from "./ui/button";
 import {
   Empty,
@@ -60,13 +57,13 @@ import {
   ContextMenuTrigger,
 } from "./ui/context-menu";
 import { Checkbox } from "./ui/checkbox";
-import { Input } from "./ui/input";
 import { cn, encodePath, isMac, toAbsoluteUrl } from "./lib/utils";
 import { useOpeninary } from "./provider/openinary-provider";
 import { VideoThumbnail } from "./components/video-thumbnail";
 import { DefaultDialog } from "./components/default-dialog";
 import { RenameSection } from "./components/rename-section";
 import { DeleteConfirmDialog } from "./components/delete-confirm-dialog";
+import { formatFileSize } from "./details-sidebar/utils";
 import { invalidateStorage, useStorageLevel } from "./hooks/use-storage-tree";
 import { useHideThumbnails } from "./hooks/use-hide-thumbnails";
 import { useFolderSummaries } from "./hooks/use-folder-summaries";
@@ -77,9 +74,6 @@ import { CreateFolderButtonWithDialog } from "./components/create-folder-button-
 import { UploadSection } from "./components/upload-section";
 import { CreateFolderSection } from "./components/create-folder-section";
 import { BulkActionBarContent } from "./components/bulk-action-bar";
-import { BatchRenameDialog } from "./components/batch-rename-dialog";
-import { ShareFolderDialog } from "./components/share-dialog";
-import { ReplaceFileDialog } from "./components/replace-file-dialog";
 import type { MediaFile } from "./types";
 
 const MIME_TYPES: Record<string, string> = {
@@ -104,17 +98,10 @@ function FileTypeIcon({
   type,
   className,
 }: {
-  type: MediaFile["type"];
+  type: "image" | "video";
   className?: string;
 }) {
-  const Icon =
-    type === "video"
-      ? FileVideo
-      : type === "audio"
-        ? Music
-        : type === "other"
-          ? File
-          : FileImage;
+  const Icon = type === "video" ? FileVideo : FileImage;
   return (
     <div
       className={cn(
@@ -129,9 +116,7 @@ function FileTypeIcon({
 
 function formatListSize(bytes?: number): string {
   if (!bytes) return "—";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${parseFloat((bytes / 1024).toFixed(2))} KB`;
-  return `${parseFloat((bytes / (1024 * 1024)).toFixed(2))} MB`;
+  return formatFileSize(bytes);
 }
 
 function formatListDate(mtime?: string): string {
@@ -146,6 +131,15 @@ type FolderItem = {
   path: string;
 };
 
+type GridDialog =
+  | { kind: "upload" }
+  | { kind: "createFolder" }
+  | { kind: "uploadToFolder"; path: string }
+  | { kind: "rename"; media: MediaFile }
+  | { kind: "renameFolder"; folder: FolderItem }
+  | { kind: "deleteMedia"; media: MediaFile }
+  | { kind: "deleteFolder"; path: string };
+
 type SelectionEntry = { path: string; name: string; kind: "file" | "folder" };
 
 const BULK_TOAST_ID = "bulk-selection-bar";
@@ -154,37 +148,17 @@ function getFolderThumbnailUrl(
   transformBaseUrl: string | null,
   item: { path: string; type: "image" | "video" },
   size: "square" | "tall" | "large",
-  transformsDisabled: boolean,
 ): string {
   if (transformBaseUrl === null) return "";
-  if (transformsDisabled) {
-    return item.type === "image"
-      ? `${transformBaseUrl}/${encodePath(item.path)}`
-      : "";
-  }
   return `${transformBaseUrl}/t/${dashboardThumbSegment(item.type, size)}/${encodePath(item.path)}`;
 }
 
-/** "" while the base is unknown or the type has no thumbnail. */
-function gridThumbnailUrl(
-  transformBaseUrl: string | null,
-  media: MediaFile,
-  transformsDisabled: boolean,
-) {
+/** "" while the base is unknown: VideoThumbnail holds its skeleton. */
+function gridThumbnailUrl(transformBaseUrl: string | null, media: MediaFile) {
   if (transformBaseUrl === null) return "";
-  if (media.type !== "image" && media.type !== "video") return "";
-  // Without transforms, images come from the raw root route; a video has no
-  // poster without ffmpeg, so the tile shows its icon instead.
-  if (transformsDisabled) {
-    return media.type === "image"
-      ? `${transformBaseUrl}/${encodePath(media.path)}`
-      : "";
-  }
-  return `${transformBaseUrl}/t/${dashboardThumbSegment(media.type, "preview")}/${encodePath(media.path)}`;
+  const kind = media.type === "image" ? "image" : "video";
+  return `${transformBaseUrl}/t/${dashboardThumbSegment(kind, "preview")}/${encodePath(media.path)}`;
 }
-
-const hasThumbnail = (type: MediaFile["type"]) =>
-  type === "image" || type === "video";
 
 export interface MediaGridProps {
   onMediaSelect: (media: MediaFile) => void;
@@ -405,7 +379,7 @@ function MediaGridBody({
   emptyFooter,
   selectionSlot,
 }: MediaGridProps) {
-  const { apiBaseUrl, transformBaseUrl, fetch, transformsDisabled, readOnly } = useOpeninary();
+  const { apiBaseUrl, transformBaseUrl, fetch, readOnly } = useOpeninary();
   const [hideThumbnails] = useHideThumbnails();
   const queryClient = useQueryClient();
   const [hoveredId, setHoveredId] = useState<string | null>(null);
@@ -417,7 +391,6 @@ function MediaGridBody({
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const setFolderPath = onFolderPathChange ?? (() => {});
 
-  // Bulk selection state
   const [selection, setSelection] = useState<Map<string, SelectionEntry>>(
     new Map(),
   );
@@ -452,31 +425,24 @@ function MediaGridBody({
   // toggle isn't visible to its `theme="auto"` (prefers-color-scheme) mode.
   const { resolvedTheme } = useTheme();
 
-  // Dialog state for grid-level context menu
-  const [gridUploadOpen, setGridUploadOpen] = useState(false);
-  const [gridCreateFolderOpen, setGridCreateFolderOpen] = useState(false);
+  // One dialog at a time, opened from the grid's and items' menus.
+  const [dialog, setDialog] = useState<GridDialog | null>(null);
+  // Radix menus hand focus back to their trigger as they close, which would
+  // pull it out of a dialog opened in the same tick: open on the next one.
+  const openDialog = (next: GridDialog) => setTimeout(() => setDialog(next), 0);
+  const closeDialog = () => setDialog(null);
+  const folderUploadTarget =
+    dialog?.kind === "uploadToFolder" ? dialog.path : null;
+  const renameTarget = dialog?.kind === "rename" ? dialog.media : null;
+  const renameFolderTarget =
+    dialog?.kind === "renameFolder" ? dialog.folder : null;
+  const deleteMediaTarget = dialog?.kind === "deleteMedia" ? dialog.media : null;
+  const deleteFolderTarget =
+    dialog?.kind === "deleteFolder" ? dialog.path : null;
 
-  // Dialog state for folder context menu (upload to folder)
-  const [folderUploadTarget, setFolderUploadTarget] = useState<string | null>(
-    null,
-  );
-
-  // Dialog state for rename
-  const [renameTarget, setRenameTarget] = useState<MediaFile | null>(null);
-  const [renameFolderTarget, setRenameFolderTarget] =
-    useState<FolderItem | null>(null);
-
-  // Dialog state for delete confirmation
-  const [deleteMediaTarget, setDeleteMediaTarget] = useState<MediaFile | null>(
-    null,
-  );
-  const [deleteFolderTarget, setDeleteFolderTarget] = useState<string | null>(
-    null,
-  );
-
-  // Dialog state for move confirmation, so picking a destination in the
-  // "Move to" picker doesn't fire the move on the same click that navigates
-  // the picker - a slow move (e.g. a folder with thousands of objects) can't
+  // Moves wait for a confirmation, so picking a destination in the "Move to"
+  // picker doesn't fire the move on the same click that navigates the
+  // picker: a slow move (e.g. a folder with thousands of objects) can't
   // be undone once started.
   const [moveMediaTarget, setMoveMediaTarget] = useState<{
     media: MediaFile;
@@ -488,19 +454,6 @@ function MediaGridBody({
 
   const mac = isMac();
 
-  // Search, type filter and sort apply to the current level. Local state:
-  // the grid is mounted per route, and ?q= would fight the folder param.
-  const [search, setSearch] = useState("");
-  const [filterType, setFilterType] = useState<
-    "all" | "image" | "video" | "audio" | "other"
-  >("all");
-  const [sortBy, setSortBy] = useState<"name" | "type" | "size" | "date">("name");
-  const [batchRenameOpen, setBatchRenameOpen] = useState(false);
-  const [shareFolder, setShareFolder] = useState<string | null>(null);
-  const [replaceTarget, setReplaceTarget] = useState<MediaFile | null>(null);
-  const filtering = search !== "" || filterType !== "all";
-
-  // Parse folder path from URL - must be called before any conditional returns
   const pathSegments = useMemo(() => {
     return folderPath && folderPath.length > 0
       ? folderPath.split("/").filter(Boolean)
@@ -509,44 +462,9 @@ function MediaGridBody({
 
   const currentDir = pathSegments.join("/");
 
-  // Current level, loaded lazily per folder (sorted server-side)
   const { data: level, error } = useStorageLevel(currentDir);
-
-  // Derived here, so every consumer below (virtualizers, summaries, menus)
-  // sees the same filtered level the toolbar describes.
-  const folders = useMemo(() => {
-    const list = level?.folders ?? [];
-    if (!search) return list;
-    const query = search.toLowerCase();
-    return list.filter((folder) => folder.name.toLowerCase().includes(query));
-  }, [level, search]);
-
-  const files = useMemo(() => {
-    let list = level?.files ?? [];
-    if (search) {
-      const query = search.toLowerCase();
-      list = list.filter((file) => file.name.toLowerCase().includes(query));
-    }
-    if (filterType !== "all") {
-      list = list.filter((file) => file.type === filterType);
-    }
-
-    return [...list].sort((a, b) => {
-      switch (sortBy) {
-        case "type":
-          return a.type.localeCompare(b.type) || a.name.localeCompare(b.name);
-        case "size":
-          return (a.size ?? 0) - (b.size ?? 0) || a.name.localeCompare(b.name);
-        case "date":
-          return (
-            new Date(a.mtime ?? 0).getTime() - new Date(b.mtime ?? 0).getTime() ||
-            a.name.localeCompare(b.name)
-          );
-        default:
-          return a.name.localeCompare(b.name);
-      }
-    });
-  }, [level, search, filterType, sortBy]);
+  const folders = useMemo(() => level?.folders ?? [], [level]);
+  const files = useMemo(() => level?.files ?? [], [level]);
 
   const effectiveColumns = sidebarOpen ? Math.max(2, columns - 1) : columns;
 
@@ -592,7 +510,6 @@ function MediaGridBody({
   useEffect(() => {
     if (!foldersEl) return;
     const compute = () => {
-      // Tile 190px + 16px gap
       setFoldersPerRow(
         Math.max(1, Math.floor((foldersEl.clientWidth + 16) / 206)),
       );
@@ -709,12 +626,7 @@ function MediaGridBody({
 
   // Full-page empty state only at the root; inside a folder the "New folder"
   // tile below keeps the layout
-  if (
-    currentDir === "" &&
-    !filtering &&
-    folders.length === 0 &&
-    files.length === 0
-  ) {
+  if (currentDir === "" && folders.length === 0 && files.length === 0) {
     return (
       <div className="flex min-h-[calc(100vh-8rem)] items-center justify-center">
         <Empty>
@@ -742,7 +654,7 @@ function MediaGridBody({
                 </BorderBeam>
                 <Button variant="outline" asChild>
                   <a
-                    href="https://docs.openinary.dev/"
+                    href={DOCS_SITE_URL}
                     target="_blank"
                     rel="noopener noreferrer"
                   >
@@ -760,7 +672,7 @@ function MediaGridBody({
               size="sm"
             >
               <a
-                href="https://docs.openinary.dev/"
+                href={DOCS_SITE_URL}
                 target="_blank"
                 rel="noopener noreferrer"
               >
@@ -781,8 +693,7 @@ function MediaGridBody({
   // thumbnail (what the grid renders), not the original: /t/<video> now streams
   // the untouched file, which would pull hundreds of MB on a hover.
   const handleMediaHover = (media: MediaFile) => {
-    if (!hasThumbnail(media.type)) return;
-    const previewUrl = gridThumbnailUrl(transformBaseUrl, media, transformsDisabled);
+    const previewUrl = gridThumbnailUrl(transformBaseUrl, media);
     if (previewUrl) preloadMedia(previewUrl, "image");
   };
 
@@ -976,7 +887,6 @@ function MediaGridBody({
         })
         .unwrap();
       invalidateStorage(queryClient);
-      // Update current folder path if we renamed the folder we're inside of
       if (path === folderPath) {
         const dir = path.includes("/") ? path.replace(/\/[^/]+$/, "") : "";
         setFolderPath(dir ? `${dir}/${newName}` : newName);
@@ -1011,7 +921,6 @@ function MediaGridBody({
         })
         .unwrap();
       invalidateStorage(queryClient);
-      // Navigate up if we deleted the current folder
       if (path === folderPath) setFolderPath(null);
     } catch {
       // error toast already shown
@@ -1171,13 +1080,6 @@ function MediaGridBody({
         <Download className="h-4 w-4" />
         Download selection
       </ContextMenuItem>
-      {!readOnly &&
-        Array.from(selection.values()).some((entry) => entry.kind === "file") && (
-          <ContextMenuItem onClick={() => setBatchRenameOpen(true)}>
-            <Pencil className="h-4 w-4" />
-            Batch rename
-          </ContextMenuItem>
-        )}
       {!readOnly && (
         <ContextMenuSub>
           <ContextMenuSubTrigger>
@@ -1230,38 +1132,35 @@ function MediaGridBody({
           />,
           selectionSlot,
         )}
-      {/* Dialogs for grid-level context menu */}
       <DefaultDialog
-        isOpen={gridUploadOpen}
-        onClose={() => setGridUploadOpen(false)}
+        isOpen={dialog?.kind === "upload"}
+        onClose={closeDialog}
         title={folderPath ? `Upload to ${folderPath}` : "Upload files"}
       >
         <UploadSection uploadToFolder={folderPath ?? undefined} />
       </DefaultDialog>
       <DefaultDialog
-        isOpen={gridCreateFolderOpen}
-        onClose={() => setGridCreateFolderOpen(false)}
+        isOpen={dialog?.kind === "createFolder"}
+        onClose={closeDialog}
         title={`Create folder${folderPath ? ` inside '${folderPath}'` : ""}`}
       >
         <CreateFolderSection
           uploadToFolder={folderPath ?? undefined}
-          onSuccessfulCreate={() => setGridCreateFolderOpen(false)}
+          onSuccessfulCreate={closeDialog}
         />
       </DefaultDialog>
 
-      {/* Dialog for folder upload context menu */}
       <DefaultDialog
         isOpen={folderUploadTarget !== null}
-        onClose={() => setFolderUploadTarget(null)}
+        onClose={closeDialog}
         title={`Upload to ${folderUploadTarget}`}
       >
         <UploadSection uploadToFolder={folderUploadTarget ?? undefined} />
       </DefaultDialog>
 
-      {/* Dialog for rename context menu */}
       <DefaultDialog
         isOpen={renameTarget !== null}
-        onClose={() => setRenameTarget(null)}
+        onClose={closeDialog}
         title={`Rename '${renameTarget?.name ?? ""}'`}
         contentClassName="max-w-[384px]"
       >
@@ -1274,17 +1173,16 @@ function MediaGridBody({
                 renameTarget.path,
                 newName,
               );
-              if (success) setRenameTarget(null);
+              if (success) closeDialog();
               return success;
             }}
           />
         )}
       </DefaultDialog>
 
-      {/* Dialog for folder rename context menu */}
       <DefaultDialog
         isOpen={renameFolderTarget !== null}
-        onClose={() => setRenameFolderTarget(null)}
+        onClose={closeDialog}
         title={`Rename '${renameFolderTarget?.name ?? ""}'`}
         contentClassName="max-w-[384px]"
       >
@@ -1296,17 +1194,16 @@ function MediaGridBody({
                 renameFolderTarget.path,
                 newName,
               );
-              if (success) setRenameFolderTarget(null);
+              if (success) closeDialog();
               return success;
             }}
           />
         )}
       </DefaultDialog>
 
-      {/* Dialog for delete media confirmation */}
       <DeleteConfirmDialog
         isOpen={deleteMediaTarget !== null}
-        onClose={() => setDeleteMediaTarget(null)}
+        onClose={closeDialog}
         title="Delete Item"
         description={`This action cannot be undone. Are you sure you want to permanently delete "${deleteMediaTarget?.name ?? ""}"?`}
         onConfirm={async () => {
@@ -1315,24 +1212,22 @@ function MediaGridBody({
             deleteMediaTarget.path,
             deleteMediaTarget.name,
           );
-          setDeleteMediaTarget(null);
+          closeDialog();
         }}
       />
 
-      {/* Dialog for delete folder confirmation */}
       <DeleteConfirmDialog
         isOpen={deleteFolderTarget !== null}
-        onClose={() => setDeleteFolderTarget(null)}
+        onClose={closeDialog}
         title="Delete Folder"
         description={`This action cannot be undone. Are you sure you want to permanently delete "${deleteFolderTarget ?? ""}" and all its contents?`}
         onConfirm={async () => {
           if (!deleteFolderTarget) return;
           await handleDeleteFolder(deleteFolderTarget);
-          setDeleteFolderTarget(null);
+          closeDialog();
         }}
       />
 
-      {/* Dialog for bulk delete confirmation */}
       <DeleteConfirmDialog
         isOpen={bulkDeleteConfirmOpen}
         onClose={() => setBulkDeleteConfirmOpen(false)}
@@ -1344,7 +1239,6 @@ function MediaGridBody({
         }}
       />
 
-      {/* Dialog for single-item move confirmation */}
       <DeleteConfirmDialog
         isOpen={moveMediaTarget !== null}
         onClose={() => setMoveMediaTarget(null)}
@@ -1362,7 +1256,6 @@ function MediaGridBody({
         }}
       />
 
-      {/* Dialog for bulk move confirmation */}
       <DeleteConfirmDialog
         isOpen={bulkMoveDestination !== null}
         onClose={() => setBulkMoveDestination(null)}
@@ -1377,55 +1270,6 @@ function MediaGridBody({
         }}
       />
 
-      <div className="mb-3 flex flex-wrap items-center gap-2 border-b pb-3">
-        <div className="relative w-48">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-ds-faint" />
-          <Input
-            type="search"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            placeholder="Search…"
-            className="pl-8"
-          />
-        </div>
-        <div className="flex items-center gap-0.5">
-          {(["all", "image", "video", "audio", "other"] as const).map((type) => (
-            <Button
-              key={type}
-              size="sm"
-              variant={filterType === type ? "secondary" : "ghost"}
-              className="h-7 px-2 text-xs capitalize"
-              onClick={() => setFilterType(type)}
-            >
-              {type}
-            </Button>
-          ))}
-        </div>
-        <span className="text-xs text-ds-faint tabular-nums">
-          {folders.length + files.length} item
-          {folders.length + files.length === 1 ? "" : "s"}
-          {filtering && level && ` of ${level.folders.length + level.files.length}`}
-        </span>
-        <select
-          aria-label="Sort by"
-          value={sortBy}
-          onChange={(event) =>
-            setSortBy(event.target.value as typeof sortBy)
-          }
-          className="ml-auto h-7 rounded-[8px] border border-ds-border-strong bg-ds-field px-2 text-xs text-ds-text outline-none"
-        >
-          <option value="name">Name</option>
-          <option value="type">Type</option>
-          <option value="size">Size</option>
-          <option value="date">Date</option>
-        </select>
-      </div>
-
-      {filtering && folders.length === 0 && files.length === 0 ? (
-        <p className="py-16 text-center text-sm text-muted-foreground">
-          No items match this search.
-        </p>
-      ) : (
       <ContextMenu>
         {/* Upload and New folder are all this menu has: none when read-only. */}
         <ContextMenuTrigger asChild disabled={readOnly}>
@@ -1476,11 +1320,7 @@ function MediaGridBody({
                         const previewItems =
                           hideThumbnails || !summary
                             ? []
-                            : transformsDisabled
-                              ? summary.previewItems.filter(
-                                  (item) => item.type === "image",
-                                )
-                              : summary.previewItems;
+                            : summary.previewItems;
                         const renderPreview = (
                           item: { path: string; type: "image" | "video" },
                           size: "square" | "tall" | "large",
@@ -1490,7 +1330,6 @@ function MediaGridBody({
                               transformBaseUrl,
                               item,
                               size,
-                              transformsDisabled,
                             )}
                             alt=""
                             className="w-full h-full object-cover"
@@ -1611,10 +1450,7 @@ function MediaGridBody({
                                     onClick={(e: React.MouseEvent) => {
                                       e.stopPropagation();
                                       const path = folder.path;
-                                      setTimeout(
-                                        () => setFolderUploadTarget(path),
-                                        0,
-                                      );
+                                      openDialog({ kind: "uploadToFolder", path });
                                     }}
                                   >
                                     <Upload className="h-4 w-4" />
@@ -1626,26 +1462,13 @@ function MediaGridBody({
                                     onClick={(e: React.MouseEvent) => {
                                       e.stopPropagation();
                                       const target = folder;
-                                      setTimeout(
-                                        () => setRenameFolderTarget(target),
-                                        0,
-                                      );
+                                      openDialog({ kind: "renameFolder", folder: target });
                                     }}
                                   >
                                     <Pencil className="h-4 w-4" />
                                     Rename
                                   </ContextMenuItem>
                                 )}
-                                <ContextMenuItem
-                                  onClick={(e: React.MouseEvent) => {
-                                    e.stopPropagation();
-                                    const path = folder.path;
-                                    setTimeout(() => setShareFolder(path), 0);
-                                  }}
-                                >
-                                  <Share2 className="h-4 w-4" />
-                                  Share folder
-                                </ContextMenuItem>
                                 <ContextMenuItem
                                   onClick={(e: React.MouseEvent) => {
                                     e.stopPropagation();
@@ -1665,10 +1488,7 @@ function MediaGridBody({
                                       onClick={(e: React.MouseEvent) => {
                                         e.stopPropagation();
                                         const path = folder.path;
-                                        setTimeout(
-                                          () => setDeleteFolderTarget(path),
-                                          0,
-                                        );
+                                        openDialog({ kind: "deleteFolder", path });
                                       }}
                                       variant="destructive"
                                     >
@@ -1777,10 +1597,22 @@ function MediaGridBody({
                                 });
                               }}
                             >
-                              <Folder
-                                className="h-3.5 w-3.5 text-muted-foreground"
-                                strokeWidth={1.5}
-                              />
+                              <svg
+                                xmlns="http://www.w3.org/2000/svg"
+                                viewBox="0 0 24 24"
+                                aria-hidden="true"
+                                className="size-3.5 shrink-0 text-muted-foreground"
+                              >
+                                <path
+                                  fill="currentColor"
+                                  d="M22 14v-2.202c0-2.632 0-3.949-.77-4.804a3 3 0 0 0-.224-.225C20.151 6 18.834 6 16.202 6h-.374c-1.153 0-1.73 0-2.268-.153a4 4 0 0 1-.848-.352C12.224 5.224 11.816 4.815 11 4l-.55-.55c-.274-.274-.41-.41-.554-.53a4 4 0 0 0-2.18-.903C7.53 2 7.336 2 6.95 2c-.883 0-1.324 0-1.692.07A4 4 0 0 0 2.07 5.257C2 5.626 2 6.068 2 6.95V14c0 3.771 0 5.657 1.172 6.828S6.229 22 10 22h4c3.771 0 5.657 0 6.828-1.172S22 17.771 22 14"
+                                  opacity=".5"
+                                />
+                                <path
+                                  fill="currentColor"
+                                  d="M12.25 10a.75.75 0 0 1 .75-.75h5a.75.75 0 0 1 0 1.5h-5a.75.75 0 0 1-.75-.75"
+                                />
+                              </svg>
                               <div
                                 className={cn(
                                   "absolute inset-0 flex items-center justify-center bg-black/50 transition-opacity",
@@ -1830,10 +1662,7 @@ function MediaGridBody({
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         const path = folder.path;
-                                        setTimeout(
-                                          () => setFolderUploadTarget(path),
-                                          0,
-                                        );
+                                        openDialog({ kind: "uploadToFolder", path });
                                       }}
                                       aria-label="Upload to folder"
                                     >
@@ -1861,10 +1690,7 @@ function MediaGridBody({
                                       onClick={(e) => {
                                         e.stopPropagation();
                                         const path = folder.path;
-                                        setTimeout(
-                                          () => setDeleteFolderTarget(path),
-                                          0,
-                                        );
+                                        openDialog({ kind: "deleteFolder", path });
                                       }}
                                       aria-label="Delete folder"
                                     >
@@ -1887,10 +1713,7 @@ function MediaGridBody({
                                 onClick={(e: React.MouseEvent) => {
                                   e.stopPropagation();
                                   const path = folder.path;
-                                  setTimeout(
-                                    () => setFolderUploadTarget(path),
-                                    0,
-                                  );
+                                  openDialog({ kind: "uploadToFolder", path });
                                 }}
                               >
                                 <Upload className="h-4 w-4" />
@@ -1902,26 +1725,13 @@ function MediaGridBody({
                                 onClick={(e: React.MouseEvent) => {
                                   e.stopPropagation();
                                   const target = folder;
-                                  setTimeout(
-                                    () => setRenameFolderTarget(target),
-                                    0,
-                                  );
+                                  openDialog({ kind: "renameFolder", folder: target });
                                 }}
                               >
                                 <Pencil className="h-4 w-4" />
                                 Rename
                               </ContextMenuItem>
                             )}
-                            <ContextMenuItem
-                              onClick={(e: React.MouseEvent) => {
-                                e.stopPropagation();
-                                const path = folder.path;
-                                setTimeout(() => setShareFolder(path), 0);
-                              }}
-                            >
-                              <Share2 className="h-4 w-4" />
-                              Share folder
-                            </ContextMenuItem>
                             <ContextMenuItem
                               onClick={(e: React.MouseEvent) => {
                                 e.stopPropagation();
@@ -1938,10 +1748,7 @@ function MediaGridBody({
                                   onClick={(e: React.MouseEvent) => {
                                     e.stopPropagation();
                                     const path = folder.path;
-                                    setTimeout(
-                                      () => setDeleteFolderTarget(path),
-                                      0,
-                                    );
+                                    openDialog({ kind: "deleteFolder", path });
                                   }}
                                   variant="destructive"
                                 >
@@ -1986,7 +1793,6 @@ function MediaGridBody({
                           const thumbnailUrl = gridThumbnailUrl(
                             transformBaseUrl,
                             media,
-                            transformsDisabled,
                           );
                           const isHovered = hoveredId === media.id;
 
@@ -2033,9 +1839,7 @@ function MediaGridBody({
                                       }
                                     />
                                   </div>
-                                  {hideThumbnails ||
-                                  !hasThumbnail(media.type) ||
-                                  (transformsDisabled && media.type === "video") ? (
+                                  {hideThumbnails ? (
                                     <FileTypeIcon type={media.type} />
                                   ) : (
                                     <VideoThumbnail
@@ -2082,10 +1886,7 @@ function MediaGridBody({
                                   {!readOnly && (
                                     <ContextMenuItem
                                       onClick={() =>
-                                        setTimeout(
-                                          () => setRenameTarget(media),
-                                          0,
-                                        )
+                                        openDialog({ kind: "rename", media })
                                       }
                                     >
                                       <Pencil className="h-4 w-4" />
@@ -2098,14 +1899,6 @@ function MediaGridBody({
                                     >
                                       <Copy className="h-4 w-4" />
                                       Make a copy
-                                    </ContextMenuItem>
-                                  )}
-                                  {!readOnly && (
-                                    <ContextMenuItem
-                                      onClick={() => setReplaceTarget(media)}
-                                    >
-                                      <Replace className="h-4 w-4" />
-                                      Replace file
                                     </ContextMenuItem>
                                   )}
                                   {!readOnly && (
@@ -2144,10 +1937,7 @@ function MediaGridBody({
                                       <ContextMenuSeparator />
                                       <ContextMenuItem
                                         onClick={() =>
-                                          setTimeout(
-                                            () => setDeleteMediaTarget(media),
-                                            0,
-                                          )
+                                          openDialog({ kind: "deleteMedia", media })
                                         }
                                         variant="destructive"
                                       >
@@ -2204,7 +1994,6 @@ function MediaGridBody({
                   const thumbnailUrl = gridThumbnailUrl(
                     transformBaseUrl,
                     media,
-                    transformsDisabled,
                   );
 
                   return (
@@ -2248,9 +2037,7 @@ function MediaGridBody({
                                 });
                               }}
                             >
-                              {hideThumbnails ||
-                              !hasThumbnail(media.type) ||
-                              (transformsDisabled && media.type === "video") ? (
+                              {hideThumbnails ? (
                                 <FileTypeIcon type={media.type} />
                               ) : (
                                 <VideoThumbnail
@@ -2341,10 +2128,7 @@ function MediaGridBody({
                                       className="cursor-pointer text-muted-foreground hover:text-destructive"
                                       onClick={(e) => {
                                         e.stopPropagation();
-                                        setTimeout(
-                                          () => setDeleteMediaTarget(media),
-                                          0,
-                                        );
+                                        openDialog({ kind: "deleteMedia", media });
                                       }}
                                       aria-label="Delete"
                                     >
@@ -2374,7 +2158,7 @@ function MediaGridBody({
                             {!readOnly && (
                               <ContextMenuItem
                                 onClick={() =>
-                                  setTimeout(() => setRenameTarget(media), 0)
+                                  openDialog({ kind: "rename", media })
                                 }
                               >
                                 <Pencil className="h-4 w-4" />
@@ -2387,14 +2171,6 @@ function MediaGridBody({
                               >
                                 <Copy className="h-4 w-4" />
                                 Make a copy
-                              </ContextMenuItem>
-                            )}
-                            {!readOnly && (
-                              <ContextMenuItem
-                                onClick={() => setReplaceTarget(media)}
-                              >
-                                <Replace className="h-4 w-4" />
-                                Replace file
                               </ContextMenuItem>
                             )}
                             {!readOnly && (
@@ -2439,7 +2215,7 @@ function MediaGridBody({
                                 <ContextMenuSeparator />
                                 <ContextMenuItem
                                   onClick={() =>
-                                    setTimeout(() => setDeleteMediaTarget(media), 0)
+                                    openDialog({ kind: "deleteMedia", media })
                                   }
                                   variant="destructive"
                                 >
@@ -2462,7 +2238,7 @@ function MediaGridBody({
         <ContextMenuContent>
           {!readOnly && (
             <ContextMenuItem
-              onClick={() => setTimeout(() => setGridUploadOpen(true), 0)}
+              onClick={() => openDialog({ kind: "upload" })}
             >
               <Upload className="h-4 w-4" />
               Upload
@@ -2470,7 +2246,7 @@ function MediaGridBody({
           )}
           {!readOnly && (
             <ContextMenuItem
-              onClick={() => setTimeout(() => setGridCreateFolderOpen(true), 0)}
+              onClick={() => openDialog({ kind: "createFolder" })}
             >
               <FolderPlus className="h-4 w-4" />
               Create folder
@@ -2478,28 +2254,6 @@ function MediaGridBody({
           )}
         </ContextMenuContent>
       </ContextMenu>
-      )}
-
-      <BatchRenameDialog
-        isOpen={batchRenameOpen}
-        items={Array.from(selection.values())
-          .filter((entry) => entry.kind === "file")
-          .map((entry) => ({ name: entry.name, path: entry.path }))}
-        onClose={() => {
-          setBatchRenameOpen(false);
-          clearSelection();
-        }}
-      />
-      <ShareFolderDialog
-        isOpen={shareFolder !== null}
-        folderPath={shareFolder}
-        onClose={() => setShareFolder(null)}
-      />
-      <ReplaceFileDialog
-        isOpen={replaceTarget !== null}
-        item={replaceTarget}
-        onClose={() => setReplaceTarget(null)}
-      />
     </>
   );
 }
