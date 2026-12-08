@@ -156,12 +156,18 @@ export function AssetsView({
   busy = false,
   beforeGrid,
   guides = true,
+  fileItems,
+  folderItems,
+  after,
 }: {
   /** Cloud's bucket switch: the outgoing bucket's files stay put but can't be used. */
   busy?: boolean;
   /** Headless helpers for the open folder (Cloud's thumbnail generator). */
   beforeGrid?: (folderPath: string | null) => React.ReactNode;
   guides?: boolean;
+  fileItems?: (file: StorageFile) => React.ReactNode;
+  folderItems?: (folder: { path: string; name: string }) => React.ReactNode;
+  after?: React.ReactNode;
 }) {
   const { Link, useSearchParam } = useDashboard();
   const { readOnly } = useOpeninary();
@@ -636,6 +642,7 @@ export function AssetsView({
             <MenuItem icon="folder" onSelect={() => setDialog({ kind: "move", entries: [entryOf(f)] })}>
               Move to folder…
             </MenuItem>
+            {fileItems?.(f)}
             <MenuSep />
             <MenuItem icon="trash" danger kbd={mobile ? undefined : "⌫"} onSelect={() => setDialog({ kind: "delete", entries: [entryOf(f)] })}>
               Delete
@@ -672,6 +679,7 @@ export function AssetsView({
           <MenuItem icon="folder" onSelect={() => setDialog({ kind: "move", entries: [entryOf(f)] })}>
             Move to folder…
           </MenuItem>
+          {folderItems?.(f)}
           <MenuSep />
           <MenuItem
             icon="trash"
@@ -1212,6 +1220,7 @@ export function AssetsView({
       <Skeleton loading={loading} id={`assets:${mobile ? "m" : view === "grid" ? `grid-${gsize}` : narrow ? "list-narrow" : "list"}:${dir}`} label="Loading assets">
         {body}
       </Skeleton>
+      {after}
       {batch}
       {ctxMenu()}
       {dragging && (

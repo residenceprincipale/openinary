@@ -1,10 +1,10 @@
-import { AssetsView } from "@openinary/dashboard";
+import { Assets } from "@/components/assets-extras";
 import { Suspense } from "react";
 
 export default function HomePage() {
   return (
     <Suspense>
-      <AssetsView guides={false} />
+      <Assets />
     </Suspense>
   );
 }
