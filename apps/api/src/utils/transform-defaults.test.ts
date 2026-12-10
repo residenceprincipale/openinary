@@ -20,3 +20,16 @@ test("saved settings apply, and only those", () => {
   assert.equal(d.video?.autoDownscale, undefined);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+test("saving keeps only the settings the engine reads", async () => {
+  const { DEFAULT_CONFIG, mergeConfig } = await import("./transform-defaults");
+  const merged = mergeConfig(DEFAULT_CONFIG, {
+    image: { quality: 70 },
+    branding: { title: "x" },
+    video: { autoDownscale: false, format: "webm" },
+  } as never);
+  assert.deepEqual(merged, {
+    image: { quality: 70, crop: null, gravity: null },
+    video: { quality: 60, autoDownscale: false },
+  });
+});

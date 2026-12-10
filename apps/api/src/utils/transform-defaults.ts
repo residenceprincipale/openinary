@@ -14,82 +14,31 @@ export const DATA_DIR =
 export const CONFIG_PATH = join(DATA_DIR, "transforms.json");
 
 export interface AppConfig {
-  image: {
-    quality: number | null;
-    format: string;
-    crop: string | null;
-    gravity: string | null;
-    background: string | null;
-    radius: string | null;
-    aspect: string | null;
-    rotate: number | null;
-    width: number | null;
-    height: number | null;
-  };
-  video: {
-    quality: number;
-    format: string;
-    autoDownscale: boolean;
-    autoDownscaleResolution: number;
-    volume: number | null;
-    crop: string | null;
-    gravity: string | null;
-    resize: string | null;
-    width: number | null;
-    height: number | null;
-    startOffset: number | null;
-    endOffset: number | null;
-  };
-  audio: {
-    quality: number;
-    format: string;
-    sampleRate: string;
-    channels: string;
-  };
-  branding: { title: string; logoUrl: string };
+  image: { quality: number | null; crop: string | null; gravity: string | null };
+  video: { quality: number; autoDownscale: boolean };
 }
 
 export const DEFAULT_CONFIG: AppConfig = {
-  image: {
-    quality: null,
-    format: "auto",
-    crop: null,
-    gravity: null,
-    background: null,
-    radius: null,
-    aspect: null,
-    rotate: null,
-    width: null,
-    height: null,
-  },
-  video: {
-    quality: 60,
-    format: "mp4",
-    autoDownscale: true,
-    autoDownscaleResolution: 720,
-    volume: null,
-    crop: null,
-    gravity: null,
-    resize: null,
-    width: null,
-    height: null,
-    startOffset: null,
-    endOffset: null,
-  },
-  audio: { quality: 192, format: "mp3", sampleRate: "44100", channels: "stereo" },
-  branding: { title: "Openinary", logoUrl: "" },
+  image: { quality: null, crop: null, gravity: null },
+  video: { quality: 60, autoDownscale: true },
 };
+
+type SavedConfig = { image?: Partial<AppConfig["image"]>; video?: Partial<AppConfig["video"]> };
+
+/** Keeps only the settings the engine applies, so stray keys never persist. */
+export function mergeConfig(base: AppConfig, patch: SavedConfig): AppConfig {
+  const image = { ...base.image, ...patch.image };
+  const video = { ...base.video, ...patch.video };
+  return {
+    image: { quality: image.quality, crop: image.crop, gravity: image.gravity },
+    video: { quality: video.quality, autoDownscale: video.autoDownscale },
+  };
+}
 
 export function readConfig(): AppConfig {
   try {
     if (existsSync(CONFIG_PATH)) {
-      const saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));
-      return {
-        image: { ...DEFAULT_CONFIG.image, ...(saved.image || {}) },
-        video: { ...DEFAULT_CONFIG.video, ...(saved.video || {}) },
-        audio: { ...DEFAULT_CONFIG.audio, ...(saved.audio || {}) },
-        branding: { ...DEFAULT_CONFIG.branding, ...(saved.branding || {}) },
-      };
+      return mergeConfig(DEFAULT_CONFIG, JSON.parse(readFileSync(CONFIG_PATH, "utf-8")));
     }
   } catch {
     // Unreadable config falls back to defaults rather than failing startup.
@@ -103,7 +52,7 @@ export function writeConfig(config: AppConfig): void {
 }
 
 export function getTransformDefaults(): TransformDefaults {
-  let saved: Partial<AppConfig>;
+  let saved: SavedConfig;
   try {
     if (!existsSync(CONFIG_PATH)) return {};
     saved = JSON.parse(readFileSync(CONFIG_PATH, "utf-8"));

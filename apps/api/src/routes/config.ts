@@ -5,7 +5,7 @@ import { getBucketStats, logger, serializeError } from "@openinary/core";
 import { apiKeyAuth, type AuthVariables } from "../middleware/auth";
 import { getSharedStorage } from "../config/storage";
 import { enginePaths } from "../config/buckets";
-import { readConfig, writeConfig } from "../utils/transform-defaults";
+import { mergeConfig, readConfig, writeConfig } from "../utils/transform-defaults";
 
 const config = new Hono<AuthVariables>();
 config.use("/*", apiKeyAuth);
@@ -32,14 +32,7 @@ config.put("/transforms", async (c) => {
     return c.json({ success: false, error: "Admin access required" }, 403);
   }
   try {
-    const body = await c.req.json();
-    const current = readConfig();
-    const merged = {
-      image: { ...current.image, ...body.image },
-      video: { ...current.video, ...body.video },
-      audio: { ...current.audio, ...body.audio },
-      branding: { ...current.branding, ...body.branding },
-    };
+    const merged = mergeConfig(readConfig(), await c.req.json());
     writeConfig(merged);
     logger.info({ config: merged }, "Transform defaults updated");
     return c.json({ success: true, data: merged });
