@@ -6,6 +6,7 @@ import { StorageCache } from "./cache";
 import { sortedKey, type CacheKeyFn } from "../../url/cache-key";
 import { S3ClientWrapper, type S3Sender } from "./s3-client";
 import logger, { serializeError } from "../logger";
+import { ValidationError } from "../errors";
 import {
   DERIVATIVE_PREFIX,
   FOLDER_SUMMARY_MAX_KEYS,
@@ -37,6 +38,11 @@ function isAggregateStats(value: unknown): value is AggregateStats {
     typeof (value as AggregateStats).fileCount === "number"
   );
 }
+
+export const isDerivativeKey = (key: string): boolean =>
+  key.startsWith(DERIVATIVE_PREFIX) &&
+  key.length > DERIVATIVE_PREFIX.length &&
+  !key.split("/").includes("..");
 
 export class CloudStorage implements StatsBackend {
   private s3Client: S3ClientWrapper;
@@ -606,7 +612,7 @@ export class CloudStorage implements StatsBackend {
   async listAllCachedTransformations(): Promise<
     { key: string; size: number; lastModified: Date }[]
   > {
-    const objects = await this.s3Client.listObjects("cache/");
+    const objects = await this.s3Client.listObjects(DERIVATIVE_PREFIX);
     return objects.map((obj) => ({
       key: obj.key,
       size: obj.size ?? 0,
@@ -616,6 +622,9 @@ export class CloudStorage implements StatsBackend {
 
   /** Deletes one cached derivative by its storage key. */
   async deleteCachedTransformation(key: string): Promise<void> {
+    if (!isDerivativeKey(key)) {
+      throw new ValidationError(`Not a cached derivative: ${key}`);
+    }
     const cached = await this.s3Client.getObjectMetadata(key);
     await this.s3Client.deleteObject(key);
     if (cached) {

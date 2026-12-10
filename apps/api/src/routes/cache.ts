@@ -7,6 +7,7 @@ import {
   listCachedFiles,
   logger,
   serializeError,
+  ValidationError,
 } from "@openinary/core";
 import { apiKeyAuth, type AuthVariables } from "../middleware/auth";
 import { getSharedStorage } from "../config/storage";
@@ -70,6 +71,9 @@ cacheRoute.delete("/cloud/*", async (c) => {
     await storage.deleteCachedTransformation(key);
     return c.json({ success: true, data: { deleted: key } });
   } catch (error) {
+    if (error instanceof ValidationError) {
+      return c.json({ success: false, error: error.message }, 400);
+    }
     logger.error({ error: serializeError(error), key }, "Failed to delete cloud cache entry");
     return c.json(
       { success: false, error: error instanceof Error ? error.message : "Unknown error" },

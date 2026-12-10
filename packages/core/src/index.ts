@@ -52,4 +52,4 @@ export {
   type BucketStats,
 } from "./utils/storage/stats-tracker";
 export { default as logger, serializeError } from "./utils/logger";
-export { NotFoundError } from "./utils/errors";
+export { NotFoundError, ValidationError } from "./utils/errors";

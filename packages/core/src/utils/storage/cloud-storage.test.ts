@@ -191,3 +191,15 @@ test("S3 stats persistence remains the default", async () => {
   await storage.persistStats(sampleStats);
   assert.deepEqual(await storage.loadPersistedStats(), sampleStats);
 });
+
+test("deleteCachedTransformation refuses keys outside cache/", async () => {
+  const sent: string[] = [];
+  const storage = storageOn(async (command) => {
+    sent.push(kind(command));
+    return {};
+  });
+  for (const key of ["media/a.jpg", "cache/", "cache/../media/a.jpg", "a.jpg"]) {
+    await assert.rejects(storage.deleteCachedTransformation(key), /Not a cached derivative/);
+  }
+  assert.deepEqual(sent, []);
+});
