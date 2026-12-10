@@ -6,11 +6,12 @@ import { apiKeyAuth, type AuthVariables } from "../middleware/auth";
 const usersRoute = new Hono<AuthVariables>();
 usersRoute.use("/*", apiKeyAuth);
 
-/** id/name/email of shareable users; any authenticated user may call it. */
+/** id/name/email of shareable users, for the admin-only share dialog. */
 usersRoute.get("/list", async (c) => {
   try {
     const user = c.get("user");
     if (!user) return c.json({ error: "Authentication required" }, 401);
+    if (user.role !== "admin") return c.json({ error: "Admin access required" }, 403);
     const users = await (await getDatabase())
       .selectFrom("user")
       .select(["id", "name", "email"])

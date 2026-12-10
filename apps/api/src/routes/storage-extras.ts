@@ -44,10 +44,15 @@ export function createStorageExtras({ storage, paths, queue }: RouteDeps) {
     return null;
   };
 
+  route.use("/permissions", async (c, next) => {
+    if (c.get("user")?.role !== "admin") {
+      return c.json({ error: "Admin access required" }, 403);
+    }
+    await next();
+  });
+
   route.get("/permissions", async (c) => {
     const folderPath = c.req.query("path") || "";
-    const denied = await guard(c, folderPath);
-    if (denied) return denied;
 
     try {
       return c.json({ success: true, data: await listPermissions(folderPath) });
@@ -73,9 +78,6 @@ export function createStorageExtras({ storage, paths, queue }: RouteDeps) {
       if (folderPath === undefined) {
         return c.json({ error: "folderPath is required" }, 400);
       }
-
-      const denied = await guard(c, folderPath);
-      if (denied) return denied;
 
       let userId = body.userId;
       if (!userId && body.email) {
@@ -113,9 +115,6 @@ export function createStorageExtras({ storage, paths, queue }: RouteDeps) {
       if (folderPath === undefined) {
         return c.json({ error: "folderPath is required" }, 400);
       }
-
-      const denied = await guard(c, folderPath);
-      if (denied) return denied;
 
       let userId = body.userId;
       if (!userId && body.email) {
