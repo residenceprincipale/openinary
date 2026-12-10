@@ -13,7 +13,7 @@
     "add-user": "node scripts/add-user.mjs"
   },
   "dependencies": {
-    "@hono/node-server": "^1.8.0",
+    "@hono/node-server": "^1.19.14",
     "@openinary/core": "workspace:*",
     "@openinary/telemetry-schema": "workspace:*",
     "@opentelemetry/api": "1.9.1",
