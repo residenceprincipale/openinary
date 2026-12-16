@@ -57,6 +57,10 @@ export function createMediaApp(
   // Deliveries are counted per bucket: "" for the env/local default.
   const bucket = urlPrefix.replace(/^\/b\//, "");
   app.use("*", recordMediaEvents(urlPrefix));
+  app.use("*", async (c, next) => {
+    await next();
+    if (c.req.method === "HEAD") await c.res.body?.cancel();
+  });
 
   const transforms = !transformsDisabled();
 
