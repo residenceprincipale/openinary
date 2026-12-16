@@ -26,7 +26,6 @@ import { count, eq } from "drizzle-orm";
 import { db } from "../../shared/db/index.js";
 import * as schema from "../../shared/db/schema/auth.js";
 import {
-  ADMIN_ORIGIN,
   ADMIN_USER_IDS,
   AUTH_COOKIE_PREFIX,
   AUTH_SECRET,
@@ -42,10 +41,11 @@ import {
   signUpClosed,
   TURNSTILE_SECRET_KEY,
 } from "../config.js";
-import { captureEvent, signupAttribution } from "./analytics.js";
+import { captureEvent } from "./analytics.js";
 import { currentSessionKv, invitationEmail, sendEmail } from "./auth.js";
-import { identifyContact } from "./loops.js";
-import { notify } from "./push.js";
+import { isAgentEmail } from "./agent-account.js";
+import { agentProvision } from "./agent-provision.js";
+import { announceNewAccount } from "./new-account.js";
 
 /** The team plugin's own permissions (who may invite, remove...), with viewer as a fourth role. */
 const teamAc = createAccessControl(defaultStatements);
@@ -106,15 +106,14 @@ async function seatLimitOf(organizationId: string): Promise<number> {
 export function createAuthInstance() {
   return betterAuth({
     database: drizzleAdapter(db, {
-      provider: "pg",
+      provider: "sqlite",
 
       schema: schema,
     }),
-    // Session reads off Postgres. Every dashboard request checks its session,
-    // and each check used to be two queries that woke Neon's suspended compute
-    // (billed 5 minutes minimum per wake): it was most of the Neon bill.
+    // Session reads off the database. Every dashboard request checks its
+    // session, and each check would otherwise be two queries.
     //
-    // Postgres stays the source of truth (storeSessionInDatabase,
+    // D1 stays the source of truth (storeSessionInDatabase,
     // verification.storeInDatabase): writes still land there, a KV miss falls
     // back to it, and sessions created before this store existed keep working
     // until they expire. KV only absorbs the reads. The price is KV's
@@ -182,7 +181,12 @@ export function createAuthInstance() {
           .where(eq(schema.user.email, email))
           .limit(1);
         if (known || !ctx.headers) return;
-        const { checkSignupEmail } = await import("./arcjet.js");
+        const { checkSignupEmail, isGmail } = await import("./arcjet.js");
+        if (isGmail(email)) {
+          throw new APIError("BAD_REQUEST", {
+            message: "Gmail addresses sign up with Continue with Google.",
+          });
+        }
         const { deny } = await checkSignupEmail(email, ctx.headers);
         if (deny) {
           throw new APIError("BAD_REQUEST", {
@@ -212,51 +216,16 @@ export function createAuthInstance() {
         });
       }),
     },
-    // One Telegram ping per new account, self-serve or admin-created, with a
-    // link to its admin page. notify() swallows every failure, so a dead bot
-    // can never cost a signup.
+    // A new account announces itself (Telegram, PostHog, Loops): see
+    // new-account.ts. An account a coding agent opened announces itself
+    // when it is claimed instead (agent-provision.ts), so the ping, the
+    // funnel and the signup emails go to a person and not a placeholder.
     databaseHooks: {
       user: {
         create: {
           after: async (created, ctx) => {
-            await notify(
-              "New Openinary Cloud account",
-              `${created.email} (${created.name})`,
-              ADMIN_ORIGIN ? `${ADMIN_ORIGIN}/users/${created.id}` : undefined,
-            );
-            // Funnel step "account created". Same user id the web app passes
-            // to posthog.identify(), so the person's anonymous marketing-site
-            // events merge into this one.
-            //
-            // Where they came from rides in on the request's own PostHog
-            // cookie (see signupAttribution) - except when the admin panel
-            // opens a waitlist account, because rpc/admin.ts hands
-            // auth.api.createUser the *admin's* headers and every account
-            // opened that way would otherwise be attributed to whatever
-            // referred the admin.
-            const attribution =
-              ADMIN_ORIGIN && ctx?.headers?.get("origin") === ADMIN_ORIGIN
-                ? {}
-                : signupAttribution(ctx?.headers?.get("cookie"));
-            await captureEvent("cloud_account_created", created.id, {
-              email: created.email,
-              $set: { email: created.email, name: created.name },
-              ...attribution,
-            });
-            // Creating the Loops contact *is* the signup sequence's trigger, so
-            // this is the one lifecycle call that can't wait for the daily sync
-            // in lib/loops.ts: an introduction email that lands a day late is a
-            // different email. Everything it needs is on `created`, so it costs
-            // one request and no reads. Swallows its own failures.
-            await identifyContact(created, {
-              plan: "free",
-              bucketCount: 0,
-              apiKeyCount: 0,
-              storageMb: 0,
-              transformCount: 0,
-              usagePercent: 0,
-              lastActiveAt: created.createdAt.toISOString(),
-            });
+            if (isAgentEmail(created.email)) return;
+            await announceNewAccount(created, ctx?.headers);
           },
         },
       },
@@ -488,6 +457,9 @@ export function createAuthInstance() {
           org: referenceId ?? null,
         }),
       }),
+      // A coding agent opens an unclaimed account over HTTP; the person
+      // claims it by email (agent-provision.ts).
+      agentProvision(),
       // Cookie-only (no storeInDatabase): the sign-in form just needs a hint of
       // which button to highlight, and the cookie is readable client-side.
       lastLoginMethod({
@@ -517,6 +489,8 @@ export function createAuthInstance() {
               endpoints: [
                 "/email-otp/send-verification-otp",
                 "/sign-in/magic-link",
+                // Claiming an agent's account signs the person in.
+                "/agent/claim",
               ],
             }),
           ]

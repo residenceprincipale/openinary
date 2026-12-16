@@ -67,20 +67,23 @@ export async function saveToCache(cachePath: string, buffer: Buffer): Promise<vo
   }
 }
 
-/** Copies an encoded file into the local cache without reading it into RAM. */
-export async function saveFileToCache(
-  cachePath: string,
-  sourcePath: string,
-): Promise<void> {
+export async function saveFileToCache(cachePath: string, sourcePath: string): Promise<void> {
   try {
     await fs.mkdir(dirname(cachePath), { recursive: true });
     const tmpPath = `${cachePath}.tmp-${process.pid}-${Date.now()}`;
-    await fs.copyFile(sourcePath, tmpPath);
+    // A hard link shares the encode's bytes instead of writing them a second
+    // time; the caller removing its own copy afterwards leaves this one
+    // intact. Across filesystems (EXDEV), or where links are not supported,
+    // it falls back to a copy.
+    try {
+      await fs.link(sourcePath, tmpPath);
+    } catch {
+      await fs.copyFile(sourcePath, tmpPath);
+    }
     await fs.rename(tmpPath, cachePath);
-    const { size } = await fs.stat(cachePath);
-    logger.debug({ cachePath, size }, "Copied encoded file to cache");
+    logger.debug({ cachePath }, "Saved to cache");
   } catch (error) {
-    logger.warn({ error: serializeError(error), cachePath }, "Failed to save file to cache");
+    logger.warn({ error: serializeError(error), cachePath }, "Failed to save to cache");
   }
 }
 

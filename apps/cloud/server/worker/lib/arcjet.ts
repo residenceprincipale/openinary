@@ -7,10 +7,10 @@
 import { ARCJET_KEY } from "../config.js";
 
 /**
- * DRY_RUN: Arcjet records what it would block, nothing is refused. Switch to
- * LIVE once the Arcjet console shows only real junk among the denials.
+ * LIVE: a flagged address gets the refusal below. DRY_RUN instead only records
+ * what it would block, to watch a rule change before it refuses anyone.
  */
-const MODE = "DRY_RUN" as const;
+const MODE = "LIVE" as const;
 
 const BASE_URL = "https://decide.arcjet.com";
 
@@ -56,6 +56,17 @@ export function verdictOf(results: Array<{
   const rule = results.find((r) => r.reason.type === "EMAIL");
   if (!rule || rule.conclusion !== "DENY") return { deny: false, types: [] };
   return { deny: rule.state !== "DRY_RUN", types: rule.reason.emailTypes ?? [] };
+}
+
+/**
+ * Gmail delivers every dot and +tag variant of an address to one inbox, which
+ * temp-mail services rent out (joneltmp+c7uw9@gmail.com, ch.loeabele07@gmail.com)
+ * and Arcjet rightly sees as plain gmail.com. New Gmail signups go through
+ * Google sign-in instead, which only hands over the account owner's address.
+ */
+export function isGmail(email: string): boolean {
+  const domain = email.toLowerCase().split("@")[1];
+  return domain === "gmail.com" || domain === "googlemail.com";
 }
 
 /**

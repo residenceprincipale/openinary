@@ -45,7 +45,8 @@ export type HomeAlert = {
   text: string;
   /** "12 min ago", "Since 2 Dec". */
   when?: string;
-  action: { label: string; href: string };
+  /** `pri` for the one way out of something blocking (Cloud: files not loading). */
+  action: { label: string; href: string; pri?: boolean };
 };
 
 type Recent = {
@@ -111,7 +112,7 @@ function useRecent() {
 
 const TONES = {
   red: { background: "var(--red-bg)", borderColor: "var(--red-line)", color: "var(--red)" },
-  amber: { background: "var(--amber-bg)", borderColor: "var(--amber-line)", color: "var(--amber)" },
+  amber: { background: "var(--amber-bg)", borderColor: "var(--amber-line)", color: "var(--amber-ink)" },
 };
 
 function Retry({ what, onRetry }: { what: string; onRetry: () => unknown }) {
@@ -187,6 +188,7 @@ export function HomePage({
   bucket,
   storagePlan,
   alerts: extraAlerts = [],
+  refused,
   hasBucket,
   canManageBuckets,
 }: {
@@ -198,6 +200,8 @@ export function HomePage({
   storagePlan?: { used: number; cap: number } | null;
   /** What else needs a look (Cloud: a plan limit near, a failed payment). */
   alerts?: HomeAlert[];
+  /** Cloud: requests refused at a plan limit per day, drawn in red on the deliveries chart. */
+  refused?: { t: number; n: number }[] | null;
   /** Self-hosted: whether a bucket is set up (undefined while loading). */
   hasBucket?: boolean;
   /** Self-hosted: whether this person may connect buckets (admins). */
@@ -228,6 +232,7 @@ export function HomePage({
 
   const s = summary.data;
   const series = s?.deliveries ? daySeries(s.deliveries) : null;
+  const refusedDays = refused?.length ? daySeries(refused) : null;
   // The chart drawn under the skeleton: the real days, sample counts.
   const sampleSeries = useMemo(() => {
     const d = daySeries([]);
@@ -435,7 +440,7 @@ export function HomePage({
             {!fileCount ? (
               <div className="s">No uploads yet</div>
             ) : recent.data?.week ? (
-              <div className="s" style={{ color: "var(--green)" }}>
+              <div className="s" style={{ color: "var(--green-ink)" }}>
                 +{recent.data.week.toLocaleString("en-US")} this week
               </div>
             ) : (
@@ -524,12 +529,29 @@ export function HomePage({
                       {fmtCount(sr.total)}
                     </span>
                     {pct && (
-                      <span className="num" style={{ color: pct.startsWith("-") ? "var(--red)" : "var(--green)" }}>
+                      <span className="num" style={{ color: pct.startsWith("-") ? "var(--red)" : "var(--green-ink)" }}>
                         {pct}
                       </span>
                     )}
                   </div>
-                  <DayChart starts={sr.starts} values={sr.values} empty={sr.total ? undefined : "Shows up after the first delivery"} />
+                  <DayChart
+                    starts={sr.starts}
+                    values={sr.values}
+                    refused={refusedDays?.values}
+                    empty={sr.total || refusedDays?.total ? undefined : "Shows up after the first delivery"}
+                  />
+                  {!!refusedDays?.total && (
+                    <div className="legend hm-legend">
+                      <span>
+                        <i className="sw" style={{ background: "var(--bar)" }} />
+                        Delivered
+                      </span>
+                      <span>
+                        <i className="sw hm-refused" />
+                        Refused at the limit <span className="f num">{fmtCount(refusedDays.total)}</span>
+                      </span>
+                    </div>
+                  )}
                 </>
               );
             })()}
@@ -811,7 +833,7 @@ export function HomePage({
                 </>
               )}
               <span className="r">
-                <Link href={a.action.href} className="btn sm">
+                <Link href={a.action.href} className={cx("btn sm", a.action.pri && "pri")}>
                   {a.action.label}
                 </Link>
               </span>

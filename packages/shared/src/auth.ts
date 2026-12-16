@@ -26,6 +26,7 @@ import {
   userAccessFrom,
 } from "./db";
 import { allowedOrigins, BUILD_TIME_SECRET, isPlaceholderSecret, resolveSecret } from "./env";
+import { readApiKeyRateLimit } from "./api-key-rate-limit";
 import { acceptInvitationsFor, pendingInvitationFor } from "./invitations";
 import { AUTH_ERROR, can, isRole, ownerIdOf } from "./permissions";
 
@@ -93,7 +94,7 @@ const truthy = (v: unknown) => v === true || v === "true" || v === 1 || v === "1
 /**
  * The URL the IdP sends people back to: always the public one. Better Auth
  * builds it from `baseURL`, which is BETTER_AUTH_INTERNAL_URL when set (the
- * full image's http://127.0.0.1:3001), and the IdP would refuse that with
+ * full image's http://127.0.0.1:3002), and the IdP would refuse that with
  * redirect_uri_mismatch. Undefined without BETTER_AUTH_URL: baseURL is then
  * the public URL anyway.
  */
@@ -319,6 +320,19 @@ export function createAuth(db: Database, secret: string, policy: AuthPolicy = re
             }
           }
         }
+
+        // A new password signs every other device out, whatever the caller
+        // asked: whoever took over a session loses it once the owner reacts.
+        if (ctx.path === "/change-password") {
+          return { context: { body: { ...(ctx.body as object), revokeOtherSessions: true } } };
+        }
+      }),
+      // A password an admin sets ends every session the member had, as a
+      // change of their own would.
+      after: createAuthMiddleware(async (ctx) => {
+        if (ctx.path !== "/admin/set-user-password" || ctx.context.returned instanceof APIError) return;
+        const userId = (ctx.body as { userId?: unknown } | undefined)?.userId;
+        if (typeof userId === "string") await ctx.context.internalAdapter.deleteUserSessions(userId);
       }),
     },
     databaseHooks: {
@@ -486,7 +500,9 @@ export function createAuth(db: Database, secret: string, policy: AuthPolicy = re
         schema: { apikey: { modelName: "apiKey" } },
         permissions: { defaultPermissions: { api: ["read", "write"] } },
         keyExpiration: { maxExpiresIn: 3650 },
-        rateLimit: { enabled: true, timeWindow: 60000, maxRequests: 100 },
+        // API_KEY_RATE_LIMIT_MAX / _WINDOW_MS. New keys copy it onto their
+        // row; syncApiKeyRateLimits moves existing ones at startup.
+        rateLimit: readApiKeyRateLimit(),
         // Where a key's bucket limit lives ({ bucketId }), as on Cloud.
         enableMetadata: true,
       }),

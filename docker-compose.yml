@@ -1,5 +1,5 @@
 services:
-  # Named volumes are created root-owned; API and web run as uid 1000.
+  # Named volumes are created root-owned; the API runs as uid 1000.
   db-init:
     profiles: ["api", "full"]
     image: alpine:3.20
@@ -73,6 +73,8 @@ services:
       - ALLOW_REMOTE_SOURCE=${ALLOW_REMOTE_SOURCE:-}
       - PUBLIC_RATE_LIMIT_MAX=${PUBLIC_RATE_LIMIT_MAX:-}
       - PUBLIC_RATE_LIMIT_WINDOW_MS=${PUBLIC_RATE_LIMIT_WINDOW_MS:-}
+      - API_KEY_RATE_LIMIT_MAX=${API_KEY_RATE_LIMIT_MAX:-}
+      - API_KEY_RATE_LIMIT_WINDOW_MS=${API_KEY_RATE_LIMIT_WINDOW_MS:-}
       # S3-compatible storage (local disk when STORAGE_BUCKET_NAME is empty)
       - STORAGE_BUCKET_NAME=${STORAGE_BUCKET_NAME:-}
       - STORAGE_REGION=${STORAGE_REGION:-}
@@ -129,7 +131,7 @@ services:
           cpus: '${DOCKER_CPU_RESERVATION:-0.5}'
           memory: ${DOCKER_MEMORY_RESERVATION:-1G}
 
-  # Full stack split in three containers: API, web, nginx. No supervisord.
+  # Full stack in two containers: the API, and nginx with the static dashboard.
   api-full:
     profiles: ["full"]
     image: openinary/openinary-api:${IMAGE_TAG:-latest}
@@ -151,7 +153,7 @@ services:
       - PORT=3002
       - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET:-}
       - BETTER_AUTH_URL=${BETTER_AUTH_URL:-http://localhost:3000}
-      - BETTER_AUTH_INTERNAL_URL=http://web:3001
+      - BETTER_AUTH_INTERNAL_URL=${BETTER_AUTH_INTERNAL_URL:-http://127.0.0.1:3002}
       - API_SECRET=${API_SECRET:-}
       # Empty = SQLite on the db-data volume. postgres://... = a shared
       # Postgres (see docs/configuration/database and docker-compose.postgres.yml).
@@ -180,6 +182,9 @@ services:
       - ALLOW_REMOTE_SOURCE=${ALLOW_REMOTE_SOURCE:-}
       - PUBLIC_RATE_LIMIT_MAX=${PUBLIC_RATE_LIMIT_MAX:-}
       - PUBLIC_RATE_LIMIT_WINDOW_MS=${PUBLIC_RATE_LIMIT_WINDOW_MS:-}
+      - API_KEY_RATE_LIMIT_MAX=${API_KEY_RATE_LIMIT_MAX:-}
+      - API_KEY_RATE_LIMIT_WINDOW_MS=${API_KEY_RATE_LIMIT_WINDOW_MS:-}
+      # S3-compatible storage (local disk when STORAGE_BUCKET_NAME is empty)
       - STORAGE_BUCKET_NAME=${STORAGE_BUCKET_NAME:-}
       - STORAGE_REGION=${STORAGE_REGION:-}
       - STORAGE_ACCESS_KEY_ID=${STORAGE_ACCESS_KEY_ID:-}
@@ -237,7 +242,7 @@ services:
     networks:
       - openinary-network
 
-  web:
+  nginx:
     profiles: ["full"]
     image: openinary/openinary-web:${IMAGE_TAG:-latest}
     build:
@@ -246,57 +251,11 @@ services:
       args:
         NEXT_PUBLIC_API_BASE_URL: ${NEXT_PUBLIC_API_BASE_URL:-/api}
         IMAGE_TAG: ${IMAGE_TAG:-latest}
-    expose:
-      - "3001"
-    volumes:
-      - db-data:/app/data
-    environment:
-      - NODE_ENV=production
-      - PORT=3001
-      - HOSTNAME=0.0.0.0
-      - DB_PATH=/app/data/auth.db
-      - NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL:-/api}
-      - BETTER_AUTH_SECRET=${BETTER_AUTH_SECRET:-}
-      - BETTER_AUTH_URL=${BETTER_AUTH_URL:-http://localhost:3000}
-      - BETTER_AUTH_INTERNAL_URL=http://web:3001
-      - DISABLE_TRANSFORMS=${DISABLE_TRANSFORMS:-false}
-      # Sign-in and SSO policy, same list as the API service.
-      - AUTH_PROVIDERS=${AUTH_PROVIDERS:-}
-      - AUTH_ALLOWED_EMAIL_DOMAINS=${AUTH_ALLOWED_EMAIL_DOMAINS:-}
-      - AUTH_DEFAULT_ROLE=${AUTH_DEFAULT_ROLE:-}
-      - AUTH_ADMIN_EMAILS=${AUTH_ADMIN_EMAILS:-}
-      - AUTH_PASSWORD_LOGIN=${AUTH_PASSWORD_LOGIN:-}
-      - AUTH_GOOGLE_CLIENT_ID=${AUTH_GOOGLE_CLIENT_ID:-}
-      - AUTH_GOOGLE_CLIENT_SECRET=${AUTH_GOOGLE_CLIENT_SECRET:-}
-      - AUTH_SSO_TYPE=${AUTH_SSO_TYPE:-}
-      - AUTH_SSO_NAME=${AUTH_SSO_NAME:-}
-      - AUTH_SSO_CLIENT_ID=${AUTH_SSO_CLIENT_ID:-}
-      - AUTH_SSO_CLIENT_SECRET=${AUTH_SSO_CLIENT_SECRET:-}
-      - AUTH_SSO_ISSUER=${AUTH_SSO_ISSUER:-}
-      - AUTH_SSO_DISCOVERY_URL=${AUTH_SSO_DISCOVERY_URL:-}
-      - AUTH_SSO_TENANT_ID=${AUTH_SSO_TENANT_ID:-}
-      - AUTH_SSO_DOMAIN=${AUTH_SSO_DOMAIN:-}
+    ports:
+      - "3000:3000"
     depends_on:
       api-full:
         condition: service_healthy
-    deploy:
-      resources:
-        limits:
-          cpus: '${WEB_CPU_LIMIT:-1.0}'
-          memory: ${WEB_MEMORY_LIMIT:-1G}
-    networks:
-      - openinary-network
-
-  nginx:
-    profiles: ["full"]
-    image: nginx:1.27-alpine
-    ports:
-      - "3000:3000"
-    volumes:
-      - ./docker/nginx.split.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      - api-full
-      - web
     networks:
       - openinary-network
 

@@ -8,12 +8,13 @@ pnpm workspaces, managed by Turbo.
 - **API**: Hono on Node (`apps/api`, port 3000)
 - **Engine**: `@openinary/core` — URL grammar, transform pipeline, storage,
   video job queue, delivery routes
-- **Dashboard**: Next.js App Router (`apps/web`, port 3001), built from
+- **Dashboard**: static Vite SPA, TanStack Router (`apps/web`, port 3001), built from
   `@openinary/dashboard` (shell, pages) and `@openinary/ui` (media browser,
   details sidebar, settings widgets)
-- **Cloud**: `apps/cloud/*` (server, web, admin) on Cloudflare Workers/Neon
+- **Cloud**: `apps/cloud/*` (server, web, admin) on Cloudflare Workers/D1
 - **Database**: SQLite via better-sqlite3 (`packages/shared/src/db.ts`)
-- **Auth**: Better Auth (session cookies + API keys), roles `admin` / `user`
+- **Auth**: Better Auth (session cookies + API keys), served by the API under
+  `/api/auth`, roles `admin` / `user`
 - **Media**: sharp for images, fluent-ffmpeg for video, S3-compatible storage
   with local filesystem fallback
 - **UI**: Base UI / Radix, Tailwind v4, lucide-react, TanStack Query
@@ -21,7 +22,7 @@ pnpm workspaces, managed by Turbo.
 ## Structure
 ```
 apps/api/           Hono media server (self-hosted)
-apps/web/           Next.js dashboard (self-hosted)
+apps/web/           Vite dashboard (self-hosted)
 apps/cloud/         Cloud server, web dashboard and admin
 apps/docs/          Astro documentation
 packages/core/      Engine: URL parsing, transforms, storage, routes, queue
@@ -110,14 +111,16 @@ created becomes `admin`; later accounts default to `user`.
 `SHARP_CONCURRENCY` (1), `STORAGE_LIMIT_MB` (0 = unlimited), `STORAGE_*` for
 S3, `CORS_ORIGIN`.
 `DISABLE_TRANSFORMS=true` runs delivery-only: no `/t`, `/authenticated`,
-`/video-status` or `/queue`, and no video worker. Set the same variable for
-the web app so the dashboard hides transform/queue/cache and uses the raw
-originals.
+`/video-status` or `/queue`, and no video worker. The dashboard reads it from
+`/config/server`, hides transform/queue/cache and uses the raw originals.
 Runtime transform defaults are saved by the Transforms page to
 `data/transforms.json` (next to `DB_PATH`).
 
-Docker: `--profile full` now runs three containers — `api-full` (API image),
-`web` (Next standalone) and `nginx` — with no supervisord. `db-init` chowns
+Docker: `--profile full` runs two containers: `api-full` (API image) and `nginx`
+(`docker/web.Dockerfile`: the static dashboard plus the proxy in front of the
+API), with no supervisord. nginx serves the pages of `apps/web/src/router.tsx`;
+any other path that is not a dashboard file goes to the API as an original, so
+a new top-level page needs its name in both nginx configs. `db-init` chowns
 the named volumes once before API startup. `--profile api` runs the API alone.
 `docker/full.Dockerfile` + `docker/supervisord.conf` are the legacy
 monolithic image kept for existing releases/CLI template.

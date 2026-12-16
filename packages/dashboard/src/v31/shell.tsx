@@ -35,10 +35,13 @@ export function Shell({
   sidebar,
   top,
   detail: detailProp,
+  banner,
   children,
 }: {
   sidebar: React.ReactNode;
   top: React.ReactNode;
+  /** A full-width bar above the whole app, sidebar included (Cloud: files not loading at a limit). */
+  banner?: React.ReactNode;
   /** The asset detail: a floating column on desktop, a panel or a sheet below. */
   detail?: { node: React.ReactNode; onClose: () => void } | null;
   children: React.ReactNode;
@@ -79,17 +82,29 @@ export function Shell({
     );
   };
   const ctx = { openNav: () => setNav(true), folded, setFolded };
+  // The bar takes its height from the app, which then fills what is left.
+  const withBanner = (app: React.ReactNode) =>
+    banner ? (
+      <div className="v31-bannered">
+        {banner}
+        {app}
+      </div>
+    ) : (
+      app
+    );
 
   if (vp !== "desktop") {
     return (
       <ShellContext.Provider value={ctx}>
       <ShellDetailContext.Provider value={setPageDetail}>
-        <div className={cx("app nar", vp === "mobile" ? "is-m" : "is-t")}>
-          <main className="frame mok">
-            {hydrated && top}
-            {hydrated && children}
-          </main>
-        </div>
+        {withBanner(
+          <div className={cx("app nar", vp === "mobile" ? "is-m" : "is-t")}>
+            <main className="frame mok">
+              {hydrated && top}
+              {hydrated && children}
+            </main>
+          </div>,
+        )}
         {nav && (
           <Drawer dir="left" cls="drawer" onClose={() => setNav(false)} label="Navigation">
             {sidebar}
@@ -113,6 +128,7 @@ export function Shell({
   return (
     <ShellContext.Provider value={ctx}>
       <ShellDetailContext.Provider value={setPageDetail}>
+      {withBanner(
       <div
         ref={appRef}
         className={cx("app", anim && "v31-anim")}
@@ -126,7 +142,8 @@ export function Shell({
           {hydrated && children}
         </main>
         {detail ? detail.node : <span />}
-      </div>
+      </div>,
+      )}
     </ShellDetailContext.Provider>
       </ShellContext.Provider>
   );
@@ -257,6 +274,8 @@ export function NavGroup({ label, id, children }: { label: string; id: string; c
 /** The app sidebar: brand with search and fold, the product's links, a footer. */
 export function SidebarApp({
   brand,
+  tag,
+  homeHref = "/get-started",
   onSearch,
   children,
   notice,
@@ -264,7 +283,12 @@ export function SidebarApp({
   account,
 }: {
   brand: React.ReactNode;
-  onSearch: () => void;
+  /** A small badge after the name, telling this app apart ("Admin"). */
+  tag?: React.ReactNode;
+  /** Where the brand leads (the admin panel has no Home). */
+  homeHref?: string;
+  /** The search button; left out when there is nothing to search. */
+  onSearch?: () => void;
   children: React.ReactNode;
   notice?: React.ReactNode;
   footer: React.ReactNode;
@@ -277,14 +301,17 @@ export function SidebarApp({
   return (
     <aside className="side">
       <div className="brand">
-        <Link href="/get-started" style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+        <Link href={homeHref} style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
           {brand}
           <b>Openinary</b>
+          {tag}
         </Link>
         <span className="tools">
-          <button type="button" className="iconbtn" aria-label="Search" onClick={onSearch}>
-            <I n="search" s="s" />
-          </button>
+          {onSearch && (
+            <button type="button" className="iconbtn" aria-label="Search" onClick={onSearch}>
+              <I n="search" s="s" />
+            </button>
+          )}
           <button
             type="button"
             className="iconbtn"

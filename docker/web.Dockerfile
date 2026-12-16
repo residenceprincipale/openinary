@@ -1,11 +1,9 @@
-# Web-only image: the Next.js standalone dashboard, no API, no nginx.
-# Compose runs it beside the API image and a small nginx proxy.
+# Dashboard image: nginx serving the static dashboard and proxying the rest to
+# the API container (docker/nginx.split.conf).
 
-FROM node:22.23.4-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS web-builder
+FROM node:22.24.0-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS web-builder
 ARG NEXT_PUBLIC_API_BASE_URL="/api"
 ARG IMAGE_TAG="latest"
-RUN apt-get update && apt-get install -y --no-install-recommends openssl && \
-    rm -rf /var/lib/apt/lists/*
 RUN corepack enable && corepack prepare pnpm@10.13.1 --activate
 
 WORKDIR /app
@@ -29,31 +27,18 @@ COPY apps/cloud/web/package.json ./apps/cloud/web/
 COPY apps/cloud/admin/package.json ./apps/cloud/admin/
 
 RUN pnpm install --filter web... --frozen-lockfile --prod=false
+
+# "web^..." builds every workspace package web depends on; web itself
+# builds below, once its env is set.
 RUN pnpm --filter "web^..." build
 
 ENV NODE_ENV=production
+# Baked into the static app: "/api" is same-origin, behind nginx.
 ENV NEXT_PUBLIC_API_BASE_URL=${NEXT_PUBLIC_API_BASE_URL}
-RUN mkdir -p /app/apps/web/public && cp /app/apps/web/src/app/favicon.ico /app/apps/web/public/favicon.ico
+ENV IMAGE_TAG=${IMAGE_TAG}
 RUN pnpm --filter web build
 
-FROM node:22.23.4-slim@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends libjemalloc2 && \
-    rm -rf /var/lib/apt/lists/* && \
-    ln -sf "$(dpkg -L libjemalloc2 | grep 'libjemalloc\.so\.2$')" /usr/lib/libjemalloc.so.2
-
-ENV NODE_ENV=production
-ENV PORT=3001
-ENV HOSTNAME=0.0.0.0
-ENV DB_PATH=/app/data/auth.db
-ENV MALLOC_ARENA_MAX=2
-ENV LD_PRELOAD=/usr/lib/libjemalloc.so.2
-
-WORKDIR /app
-COPY --from=web-builder /app/apps/web/.next/standalone /app
-COPY --from=web-builder /app/apps/web/.next/static /app/apps/web/.next/static
-COPY --from=web-builder /app/apps/web/public /app/apps/web/public
-
-RUN mkdir -p /app/data && chown -R node:node /app/data /app/apps/web
-USER node
-EXPOSE 3001
-CMD ["node", "apps/web/server.js"]
+FROM nginx:1.27-alpine
+COPY docker/nginx.split.conf /etc/nginx/nginx.conf
+COPY --from=web-builder /app/apps/web/dist /app/web
+EXPOSE 3000

@@ -304,12 +304,7 @@ export class VideoWorker extends EventEmitter {
         const sourceExt = job.file_path.split(".").pop()?.toLowerCase();
         const { format } = determineOutputFormat(sourceExt, params.format);
         const contentType = contentTypeForFormat(format);
-        await this.storage.uploadFromFile(
-          job.file_path,
-          params,
-          encoded.filePath,
-          contentType,
-        );
+        await this.storage.uploadFile(job.file_path, params, encoded.filePath, contentType);
       }
 
       await this.store.updateJobStatus(job.id, "completed", 100);

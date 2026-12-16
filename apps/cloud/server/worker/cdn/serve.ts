@@ -132,6 +132,8 @@ type DeliveryContext = {
   path: string;
   kind: DeliveryKind;
   cache: CacheOutcome;
+  /** The parsed transform segment, for the Axiom row only. */
+  transform?: string;
   /**
    * Shipped to Axiom (flagged quiet) but kept out of the customer's activity tab: the
    * dashboard talking to itself (its thumbnail handshake, anything else
@@ -406,6 +408,7 @@ export async function handleCdnRequest(
       cache: delivery.cache,
       status: response.status,
       quiet: delivery.quiet,
+      transform: delivery.transform,
     });
     const userId = delivery.userId;
     // Viewer + asset, so UsageMeter can tell one viewing that re-opened the
@@ -508,6 +511,8 @@ async function serveCdnRequest(
   if (!overlayScope.ok) return textResponse(400, overlayScope.error);
   const req = classify(overlayScope.path);
   delivery.path = req.relativePath;
+  // As the customer wrote it, before l_ was rewritten into the tenant scope.
+  delivery.transform = requested.transform || undefined;
   delivery.kind = req.isImage ? "image" : req.isVideo ? "video" : "other";
   // Set here, not on the 404 branch further down: once the browser has filled
   // the thumbnail cache these requests are served, and marking them only on
@@ -572,11 +577,11 @@ async function serveCdnRequest(
     return textResponse(404, "Not found");
   }
   // The overlay must exist too, for the same reason.
-  if (overlayScope.overlayRelativePath !== null) {
+  for (const overlayRelativePath of overlayScope.overlayRelativePaths) {
     const missing = await overlayMissingResponse(
       await mediaForRoot(env, tenantRoot),
       tenantRoot,
-      overlayScope.overlayRelativePath,
+      overlayRelativePath,
     );
     if (missing) return missing;
   }
@@ -627,7 +632,7 @@ async function serveCdnRequest(
   // key the container writes under (see container/cache-params.ts).
   upstream.headers.set(CACHE_PARAMS_HEADER, JSON.stringify(params));
   // Same rule: an external bucket's sealed connection (from the KV, never
-  // Postgres) so the container reads the original without a lookup of its
+  // D1) so the container reads the original without a lookup of its
   // own, and never anything a client sent under that name.
   const sealed = await sealedForRoot(env, tenantRoot);
   if (sealed) upstream.headers.set(CONNECTION_HEADER, JSON.stringify(sealed));
@@ -665,7 +670,7 @@ async function serveCdnRequest(
   // which useVideoStatus treats as "keep polling".
   if (req.isVideo && !req.isThumbnailRequest) {
     delivery.quiet = true;
-    // Read from Postgres and the container's Durable Object, never from the
+    // Read from D1 and the container's Durable Object, never from the
     // container itself: answering this must not cost the wake it predicts.
     const estimate = await videoProcessingEstimate(
       env,

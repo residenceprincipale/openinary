@@ -11,8 +11,6 @@ export interface VideoContext {
   params: VideoTransformParams;
   isImageOutput: boolean;
   isThumbnail: boolean;
-  /** Probed source duration in seconds. Set for thumbnails so seeks clamp. */
-  duration?: number;
   /** Host-app overrides for video encode defaults. */
   defaults?: TransformDefaults;
 }

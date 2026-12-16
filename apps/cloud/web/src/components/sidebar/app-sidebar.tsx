@@ -26,12 +26,13 @@ import {
 } from "@openinary/dashboard";
 import { DOCS_SITE_URL } from "@openinary/site";
 import { useQuery } from "@tanstack/react-query";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter } from "@/lib/nav";
 import { useState } from "react";
 import { Skeleton } from "skullet/react";
 
 import { useBucketSwitch } from "@/components/sidebar/bucket-switch-context";
 import { ReleaseNotice } from "./release-notice";
+import { CdnLimitCount } from "@/components/limit-bar";
 import { UpgradeCard } from "@/components/sidebar/upgrade-card";
 import { openSupport } from "@/components/support";
 import { useAccount } from "@/hooks/use-account";
@@ -131,7 +132,7 @@ export function AppSidebar() {
       }
       account={<Account />}
     >
-      <AppNavLinks uploaderHref={UPLOADER_HREF} />
+      <AppNavLinks uploaderHref={UPLOADER_HREF} homeTag={<CdnLimitCount />} />
     </SidebarApp>
   );
 }

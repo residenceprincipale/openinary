@@ -8,6 +8,8 @@ import {
   axiomRows,
   type DeliveryEvent,
   MAX_EVENTS,
+  withoutTransform,
+  blockedSince,
 } from "./lib/delivery-log.js";
 import { writeBlocked } from "./owner-cache.js";
 
@@ -107,6 +109,10 @@ export class UsageMeter extends DurableObject<Env> {
   #seen = new Map<string, number>();
   // Deliveries per UTC day and "bucket\npath" not yet merged into storage.
   #paths = new Map<number, Map<string, number>>();
+  // Quota refusals (402) per UTC day not yet merged into storage, and when the
+  // current run of them began: the dashboard's "files not loading" bar.
+  #refused = new Map<number, number>();
+  #blockedSince: number | null = null;
   #prunedTopDay = 0;
   #flushDueAt = 0;
   #flushMs = FLUSH_INTERVAL_MS;
@@ -150,6 +156,7 @@ export class UsageMeter extends DurableObject<Env> {
       this.#onboarded = (await ctx.storage.get<boolean>("onboarded")) ?? false;
       this.#delivered = (await ctx.storage.get<boolean>("delivered")) ?? false;
       this.#storageBytes = (await ctx.storage.get<number>("storageBytes")) ?? 0;
+      this.#blockedSince = (await ctx.storage.get<number>("blockedSince")) ?? null;
       this.#outbox = (await ctx.storage.get<number[]>("outbox")) ?? [];
       this.#alarmAt = await ctx.storage.getAlarm();
     });
@@ -222,6 +229,17 @@ export class UsageMeter extends DurableObject<Env> {
         let today = this.#paths.get(day);
         if (!today) this.#paths.set(day, (today = new Map()));
         today.set(key, (today.get(key) ?? 0) + 1);
+      }
+      if (event.s === 402) {
+        const day = Math.floor(event.t / DAY_MS) * DAY_MS;
+        this.#refused.set(day, (this.#refused.get(day) ?? 0) + 1);
+      }
+      // Written only when a run of refusals starts or ends, not per request.
+      const since = blockedSince(this.#blockedSince, event);
+      if (since !== this.#blockedSince) {
+        this.#blockedSince = since;
+        if (since === null) await this.ctx.storage.delete("blockedSince");
+        else await this.ctx.storage.put("blockedSince", since);
       }
     }
     const first = !quiet && event.cdn > 0 && !this.#delivered;
@@ -318,6 +336,23 @@ export class UsageMeter extends DurableObject<Env> {
   }
 
   /**
+   * Requests refused at a quota (402) per UTC day since `since`, from the
+   * stored days plus this window, and when the current run of refusals began
+   * (null once a delivery went out again).
+   */
+  async refused(since: number): Promise<{ since: number | null; days: { day: number; n: number }[] }> {
+    const from = Math.floor(since / DAY_MS) * DAY_MS;
+    const stored = await this.ctx.storage.list<number>({ prefix: "refused:", start: `refused:${from}` });
+    const days = new Map<number, number>();
+    for (const [key, n] of stored) days.set(Number(key.slice("refused:".length)), n);
+    for (const [day, n] of this.#refused) if (day >= from) days.set(day, (days.get(day) ?? 0) + n);
+    return {
+      since: this.#blockedSince,
+      days: [...days].sort((a, b) => a[0] - b[0]).map(([day, n]) => ({ day, n })),
+    };
+  }
+
+  /**
    * Just the count Autumn has not been told about yet. Separate from recent()
    * because the plan tab asks for this on every open and needs none of the
    * log: answering from memory avoids listing 500 stored events for a
@@ -334,7 +369,7 @@ export class UsageMeter extends DurableObject<Env> {
    * dropping a file into our dashboard - POST /upload takes both, and only
    * the token path can be reached without our session cookie.
    *
-   * Here rather than in a Postgres column because this object is already the
+   * Here rather than in a D1 column because this object is already the
    * per-account thing the Get started page reads (see pending()), so it costs
    * no migration and no extra round trip. One storage write per account, ever:
    * the guard makes every upload after the first free.
@@ -378,6 +413,8 @@ export class UsageMeter extends DurableObject<Env> {
     this.#buckets = [];
     this.#seen.clear();
     this.#paths.clear();
+    this.#refused.clear();
+    this.#blockedSince = null;
     this.#unconfirmed = {};
     this.#apiUpload = false;
     this.#onboarded = false;
@@ -493,7 +530,10 @@ export class UsageMeter extends DurableObject<Env> {
   }
 
   async #enqueue(batch: number, events: DeliveryEvent[], quiet: DeliveryEvent[]): Promise<void> {
-    await this.ctx.storage.put({ [`outbox:${batch}:p`]: events, [`outbox:${batch}:q`]: quiet });
+    await this.ctx.storage.put({
+      [`outbox:${batch}:p`]: withoutTransform(events),
+      [`outbox:${batch}:q`]: withoutTransform(quiet),
+    });
     this.#outbox.push(batch);
     if (this.#outbox.length > OUTBOX_MAX_BATCHES) {
       const dropped = this.#outbox.splice(0, this.#outbox.length - OUTBOX_MAX_BATCHES);
@@ -521,8 +561,9 @@ export class UsageMeter extends DurableObject<Env> {
       flushDueAt: this.#flushDueAt,
     });
     await this.#persistPaths();
+    await this.#persistRefused();
     if (events.length === 0) return;
-    await this.ctx.storage.put(`log:${Date.now()}`, events);
+    await this.ctx.storage.put(`log:${Date.now()}`, withoutTransform(events));
 
     const segments = await this.ctx.storage.list<DeliveryEvent[]>({
       prefix: "log:",
@@ -567,6 +608,21 @@ export class UsageMeter extends DurableObject<Env> {
       });
       if (old.size) await this.ctx.storage.delete([...old.keys()]);
     }
+  }
+
+  // Same shape as #persistPaths: one read and one write per day touched, and
+  // days past the retention dropped as they go.
+  async #persistRefused(): Promise<void> {
+    if (this.#refused.size === 0) return;
+    const windows = this.#refused;
+    this.#refused = new Map();
+    for (const [day, n] of windows) {
+      const key = `refused:${day}`;
+      await this.ctx.storage.put(key, ((await this.ctx.storage.get<number>(key)) ?? 0) + n);
+    }
+    const today = Math.floor(Date.now() / DAY_MS) * DAY_MS;
+    const old = await this.ctx.storage.list({ prefix: "refused:", end: `refused:${today - TOP_RETENTION_DAYS * DAY_MS}` });
+    if (old.size) await this.ctx.storage.delete([...old.keys()]);
   }
 
   /**

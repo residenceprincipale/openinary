@@ -3,6 +3,70 @@ title: "Changelog"
 description: "New features, improvements, and fixes shipped in Openinary"
 ---
 
+<Update label="December 16, 2026" description="v0.12.3" tags={["Improvement"]}>
+  ## Improvements
+
+**A dashboard that is easier to read**: gray, green and amber text is darker in the light theme, and red text is lighter in the dark theme. Buttons that delete or revoke have a deeper red in the dark theme, so their label stays readable. Fields also show a stronger border when you type in them. The layout does not change.
+</Update>
+
+<Update label="December 16, 2026" description="v0.12.2" tags={["Fix", "Improvement"]}>
+  ## Improvements
+
+**Less memory for videos**: a finished video is now streamed from disk to the cache and your bucket, instead of being loaded whole into the API's memory first. Thanks to @flement for this change.
+
+  ## Bug fixes
+
+**Dashboard notifications and ⌘K are back in place**: since v0.12.0, the dashboard's notifications landed in the top left corner, over the logo, and the ⌘K command palette opened below the visible part of the window. Some styles were missing from the build.
+
+**A new password signs out other devices**: changing your password now ends every other session on your account, and the device you made the change from stays signed in. When an admin sets a member's password, all of that member's sessions end. Before, those sessions stayed open.
+
+**Failed video encodes no longer fill the disk**: a video that failed or timed out left its temporary files behind. They are now removed. Thanks to @flement for the fix.
+</Update>
+
+<Update label="December 15, 2026" description="v0.12.1" tags={["Fix"]}>
+  ## Bug fixes
+
+**Video thumbnails past the end of the video**: a `tt` beyond the last image, like `/t/t_true,tt_60,f_jpg/clip.mp4` on a 10 second clip, now gives a frame from the last half second instead of an error. It also works when the sound runs longer than the images. Thanks to @flement for the fix. See [video transformations](/media-transformations/video-transformations).
+</Update>
+
+<Update label="December 14, 2026" description="v0.12.0" tags={["Improvement"]}>
+  ## Improvements
+
+**A lighter dashboard**: the dashboard is now a static app that nginx serves directly, instead of a Next.js server running next to the API. The `openinary/openinary` image runs one Node process instead of two and drops from 480 MB to 410 MB, and moving between pages no longer waits on a server. Nothing to change on your side: URLs, settings, data and environment variables carry over.
+</Update>
+
+<Update label="December 14, 2026" description="v0.11.7" tags={["Feature", "Fix"]}>
+  ## New features
+
+**Chained transformations**: put several transformation groups one after the other, like `/t/w_360,c_fill/w_120,r_60/photo.jpg`, and each group works on the result of the previous one. Up to 5 groups per URL, for images. Before, the second group was read as a folder and the URL returned a 404. See [image transformations](/media-transformations/image-transformations).
+
+  ## Bug fixes
+
+**Downloads no longer load the whole file into memory**: `/download` now streams the original from local storage or your bucket, so downloading a large video no longer spikes the API's memory. Thanks to @flement for the fix.
+</Update>
+
+<Update label="December 14, 2026" description="v0.11.6" tags={["Improvement"]}>
+  ## Improvements
+
+**Smaller Docker images**: `openinary/openinary` drops from 1.7 GB to 480 MB and `openinary/openinary-api` from 1.6 GB to 350 MB, so pulls and updates are faster. The images now ship only production dependencies and an FFmpeg built for what Openinary needs. Containers also stop in about a second instead of five. Nothing to change on your side: data, volumes and settings carry over.
+</Update>
+
+<Update label="December 13, 2026" description="v0.11.5" tags={["Fix"]}>
+  ## Bug fixes
+
+**Media stops loading with S3 storage**: a request the browser dropped (seeking in a video, scrolling it out of view, changing page fast) kept its connection to the bucket open for good. After 50 of them, every file request hung until the proxy timed out. Dropped requests now release their connection.
+</Update>
+
+<Update label="December 13, 2026" description="v0.11.4" tags={["Fix", "Improvement"]}>
+  ## Improvements
+
+**API key rate limit**: a valid key over its limit now gets `429 Too Many Requests` with a `Retry-After` header, instead of `401`. The limit is set with `API_KEY_RATE_LIMIT_MAX` and `API_KEY_RATE_LIMIT_WINDOW_MS` (100 requests per minute by default, `0` turns it off), and existing keys follow it on the next start.
+
+  ## Bug fixes
+
+**Video `c_fit` and `c_pad`**: videos now keep their aspect ratio. `c_fit` fits the video inside the box, and `c_pad` adds black bars instead of stretching the picture.
+</Update>
+
 <Update label="December 8, 2026" description="v0.11.3" tags={["Fix"]}>
   ## Bug fixes
 

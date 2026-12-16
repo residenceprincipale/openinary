@@ -1,7 +1,7 @@
 # Dokploy / Docker Compose deployment for the split Openinary stack.
 #
-# Deploy this file from a checkout of the repository: the nginx service mounts
-# ./docker/nginx.split.conf, and api/web build from their Dockerfiles.
+# Deploy this file from a checkout of the repository: both services build from
+# their Dockerfiles.
 # Required environment variables in Dokploy:
 #   BETTER_AUTH_URL      e.g. https://media.example.com
 #   BETTER_AUTH_SECRET   openssl rand -hex 32
@@ -39,7 +39,7 @@ services:
       PORT: "3002"
       BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET}
       BETTER_AUTH_URL: ${BETTER_AUTH_URL:?set BETTER_AUTH_URL}
-      BETTER_AUTH_INTERNAL_URL: http://web:3001
+      BETTER_AUTH_INTERNAL_URL: http://127.0.0.1:3002
       API_SECRET: ${API_SECRET:?set API_SECRET}
       DB_PATH: /app/data/auth.db
       MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-50}
@@ -82,7 +82,7 @@ services:
       retries: 12
       start_period: 15s
 
-  web:
+  nginx:
     build:
       context: .
       dockerfile: docker/web.Dockerfile
@@ -93,29 +93,8 @@ services:
     depends_on:
       api-full:
         condition: service_healthy
-    environment:
-      NODE_ENV: production
-      PORT: "3001"
-      HOSTNAME: 0.0.0.0
-      DB_PATH: /app/data/auth.db
-      NEXT_PUBLIC_API_BASE_URL: /api
-      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET:?set BETTER_AUTH_SECRET}
-      BETTER_AUTH_URL: ${BETTER_AUTH_URL:?set BETTER_AUTH_URL}
-      BETTER_AUTH_INTERNAL_URL: http://web:3001
-      DISABLE_TRANSFORMS: ${DISABLE_TRANSFORMS:-false}
-    volumes:
-      - openinary-data:/app/data
-
-  nginx:
-    image: nginx:1.27-alpine
-    restart: unless-stopped
-    depends_on:
-      - api-full
-      - web
     ports:
       - "3000:3000"
-    volumes:
-      - ./docker/nginx.split.conf:/etc/nginx/nginx.conf:ro
 
 volumes:
   openinary-data:

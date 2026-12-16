@@ -20,6 +20,7 @@ import { MAX_EVENTS } from "../lib/delivery-log.js";
 import { readActivityPage } from "../activity.js";
 import { ACTIVITY_RETENTION_DAYS, activityFilters, decodeCursor, PAGE_SIZE } from "../lib/activity-query.js";
 import { recentVideoJobs } from "../video-jobs.js";
+import { withoutUnclaimedHold } from "../lib/agent-account.js";
 import { accountProcedure, protectedProcedure } from "./orpc.js";
 
 /** Option ids from the onboarding form, never free text. */
@@ -39,7 +40,10 @@ export const usageRouter = {
       getUsage(userId, context.account.customerData),
       pendingCdnRequests(context.env, userId),
     ]);
-    return withPendingCdn(summary, pendingCdn);
+    return withPendingCdn(
+      withoutUnclaimedHold(summary, context.account.customerData.email),
+      pendingCdn,
+    );
   }),
 
   /**
@@ -63,6 +67,21 @@ export const usageRouter = {
         return [];
       }
     }),
+
+  /**
+   * Requests refused at a quota (402) per day over the last 30 days, and when
+   * the current run of refusals began: the "files not loading" bar and the
+   * Home chart's red bars. One Durable Object read.
+   */
+  refused: protectedProcedure.handler(({ context }) =>
+    meterFor(context.env.USAGE_METER, context.account.accountId)
+      .refused(Date.now() - 30 * 24 * 60 * 60 * 1000)
+      .catch((error) => {
+        // A nicety on top of the limit itself, which usage.get already says.
+        console.error("Failed to read refused requests", error);
+        return { since: null, days: [] };
+      }),
+  ),
 
   /**
    * The one Get started step nothing else can answer: has this account's own
@@ -138,7 +157,7 @@ export const usageRouter = {
    * Every publicly served asset this account delivered recently, and every
    * video job it paid container time for. Two sources because they are billed
    * by two different mechanisms and held in two different places: deliveries
-   * live in the account's UsageMeter instance, video jobs in Postgres, where
+   * live in the account's UsageMeter instance, video jobs in D1, where
    * they are durable and where the timestamps that were billed already sit.
    */
   activity: protectedProcedure.handler(async ({ context }) => {
@@ -162,7 +181,7 @@ export const billingRouter = {
     .handler(async ({ context, input }) => {
       const paymentUrl = await startUpgradeCheckout(
         context.account.accountId,
-        input?.returnTo && DASHBOARD_ORIGIN ? dashboardUrl.getStarted : planSettingsUrl,
+        !DASHBOARD_ORIGIN ? undefined : input?.returnTo ? dashboardUrl.getStarted : dashboardUrl.upgraded,
       );
       return { paymentUrl };
     }),

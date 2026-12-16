@@ -24,7 +24,7 @@ import {
   WsLogo,
 } from "@openinary/dashboard";
 import { useOpeninary } from "@openinary/ui";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname, useRouter } from "@/lib/nav";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { Skeleton } from "skullet/react";
 

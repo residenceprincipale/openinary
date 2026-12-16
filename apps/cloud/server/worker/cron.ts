@@ -1,10 +1,11 @@
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, like, lt, or } from "drizzle-orm";
 import { db } from "../shared/db/index.js";
-import { user } from "../shared/db/schema/auth.js";
+import { user, verification } from "../shared/db/schema/auth.js";
 import { videoJob } from "../shared/db/schema/video-job.js";
 import { meterJob } from "../shared/video-metering.js";
 import { app } from "./app.js";
 import { AUTH_URL, AXIOM, DASHBOARD_ORIGIN } from "./config.js";
+import { expiredUnclaimed } from "./lib/agent-account.js";
 import { meterStorageDay } from "./lib/billing.js";
 import { syncLifecycle } from "./lib/loops.js";
 import { notify } from "./lib/push.js";
@@ -16,6 +17,26 @@ import { reconcileDay } from "./reconcile.js";
 // `controller.cron` is the raw expression, so a typo here silently turns the
 // lifecycle sync off and runs video metering twice a day instead.
 const DAILY_CRON = "0 7 * * *";
+
+/**
+ * Deletes the accounts coding agents opened that nobody claimed in time
+ * (lib/agent-provision.ts), and the rate-limit and claim rows that expired.
+ */
+async function deleteUnclaimedAgentAccounts(env: Env): Promise<void> {
+  const { deleteAccountEverywhere } = await import("./lib/teardown.js");
+  for (const account of await expiredUnclaimed()) {
+    await deleteAccountEverywhere(env, account.id, account.email);
+    await db.delete(user).where(eq(user.id, account.id));
+  }
+  await db
+    .delete(verification)
+    .where(
+      and(
+        or(like(verification.identifier, "agent-provision:%"), like(verification.identifier, "agent-claim%")),
+        lt(verification.expiresAt, new Date()),
+      ),
+    );
+}
 
 /**
  * Bills every completed video job the container did not already bill when it
@@ -104,8 +125,9 @@ export function scheduled(
 ): void {
   // ctx.waitUntil discards a rejection, so both jobs could fail forever in
   // silence - meterCompletedVideoJobs threw on every tick for two days once
-  // Neon's compute allowance ran out, and the first report was a customer
-  // who couldn't sign in. The six-hourly tick queries Postgres unconditionally,
+  // the database's compute allowance ran out (Neon, August 2026), and the
+  // first report was a customer who couldn't sign in. The six-hourly tick
+  // queries the database unconditionally,
   // which makes it a database health check that already exists; this just
   // gives it a mouth, in the Telegram chat already watched for signups.
   //
@@ -118,6 +140,7 @@ export function scheduled(
   if (controller.cron === DAILY_CRON) {
     ctx.waitUntil(syncLifecycle().catch(alert("syncLifecycle")));
     ctx.waitUntil(reconcileDeliveries().catch(alert("reconcileDeliveries")));
+    ctx.waitUntil(deleteUnclaimedAgentAccounts(env).catch(alert("deleteUnclaimedAgentAccounts")));
     // One day of storage on every Pay as you go account. Daily, and only
     // here: each run bills a full day (see meterStorageDay).
     ctx.waitUntil(

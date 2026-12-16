@@ -1,5 +1,5 @@
-import { mkdtemp, rmdir, unlink } from "fs/promises";
-import { join } from "path";
+import { mkdtemp, readFile, rm, writeFile } from "fs/promises";
+import { extname, join } from "path";
 import { tmpdir } from "os";
 import { randomUUID } from "crypto";
 import type { TransformDefaults, VideoTransformParams } from "../../types";
@@ -57,6 +57,89 @@ async function convertWithSharp(
   }
 }
 
+function convertThumbnail(
+  buffer: Buffer,
+  format: string,
+  params: VideoTransformParams,
+): Promise<Buffer> {
+  const qualityValue =
+    params.quality !== undefined
+      ? typeof params.quality === "string"
+        ? parseInt(params.quality, 10)
+        : params.quality
+      : 80;
+  return convertWithSharp(buffer, normalizeFormat(format), qualityValue);
+}
+
+type VideoRun = {
+  storage: CloudStorage | null;
+  paths: EnginePaths;
+  settings: VideoSettings;
+  defaults?: TransformDefaults;
+};
+
+async function prepareEncode(inputPath: string, params: VideoTransformParams, run: VideoRun) {
+  const tmpDir = await mkdtemp(join(tmpdir(), "video-"));
+
+  const sourceExt = inputPath.split(".").pop()?.toLowerCase();
+
+  const { format, isImageOutput, isThumbnail } = determineOutputFormat(
+    sourceExt,
+    params.format,
+  );
+
+  // For thumbnails, always let ffmpeg output JPEG, it is universally supported
+  // regardless of ffmpeg build flags (no libwebp required).
+  // We post-process with sharp afterwards if the requested format differs.
+  const ffmpegFormat = isThumbnail ? "jpg" : format;
+  const needsSharpConversion =
+    isThumbnail &&
+    IMAGE_FORMATS.has(normalizeFormat(format)) &&
+    SHARP_CONVERTED_FORMATS.has(normalizeFormat(format));
+
+  const outputPath = join(tmpDir, `${randomUUID()}.${ffmpegFormat}`);
+
+  const context: VideoContext = {
+    inputPath,
+    outputPath,
+    tmpDir,
+    // A copy: staging the overlay below rewrites overlayPath to a temp file,
+    // and the caller (the video worker) keys the cloud cache upload on its
+    // own params. Mutating them uploaded every overlaid video under a random
+    // key, so no other instance, and no restart, ever found it again.
+    params: { ...params },
+    isImageOutput,
+    isThumbnail,
+    defaults: run.defaults,
+  };
+
+  let overlay: StagedSource | undefined;
+
+  try {
+    if (context.params.overlayPath) {
+      overlay = await stageSource(run.storage, run.paths, context.params.overlayPath);
+      context.params.overlayPath = overlay.path;
+    }
+
+    // Order matters: thumbnail extraction or trimming first, auto-downscale, resize, then quality
+    const builder = await new VideoCommandBuilder(context, run.settings).apply(
+      applyThumbnailExtraction,
+      applyTrimming,
+      applyAutoDownscale,
+      applyResize,
+      applyOverlay,
+      applyQuality,
+      // After quality: its audioCodec("copy") would drop the filter.
+      applyVolume,
+    );
+    return { builder, tmpDir, overlay, format, needsSharpConversion };
+  } catch (error) {
+    await overlay?.cleanup();
+    await rm(tmpDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
 /**
  * Transform a video with the specified parameters.
  *
@@ -76,153 +159,51 @@ async function convertWithSharp(
  *      buffer is post-processed by sharp, this avoids relying on optional
  *      ffmpeg build flags such as libwebp.
  */
-type VideoRun = {
-  storage: CloudStorage | null;
-  paths: EnginePaths;
-  settings: VideoSettings;
-  defaults?: TransformDefaults;
-};
-
-type PipelineResult =
-  | { buffer: Buffer; outputPath?: undefined; cleanup?: undefined }
-  | { buffer?: undefined; outputPath: string; cleanup: () => Promise<void> };
-
-/** Shared pipeline: ffmpeg writes one file, and the caller decides whether to
- *  read it into memory (thumbnails) or stream it to storage (video worker). */
-async function runVideoPipeline(
-  inputPath: string,
-  params: VideoTransformParams,
-  run: VideoRun,
-  onProgress: ((progress: EncodeProgress) => void) | undefined,
-  keepOutput: boolean,
-): Promise<PipelineResult> {
-  const tmpDir = await mkdtemp(join(tmpdir(), "video-"));
-  const sourceExt = inputPath.split(".").pop()?.toLowerCase();
-
-  const { format, isImageOutput, isThumbnail } = determineOutputFormat(
-    sourceExt,
-    params.format,
-  );
-
-  const ffmpegFormat = isThumbnail ? "jpg" : format;
-  const needsSharpConversion =
-    isThumbnail &&
-    IMAGE_FORMATS.has(normalizeFormat(format)) &&
-    SHARP_CONVERTED_FORMATS.has(normalizeFormat(format));
-
-  const outputPath = join(tmpDir, `${randomUUID()}.${ffmpegFormat}`);
-
-  let duration: number | undefined;
-  if (isThumbnail) {
-    try {
-      const { getVideoInfo } = await import("./video-info");
-      duration = (await getVideoInfo(inputPath)).duration;
-    } catch {
-      // Non-fatal: fall back to seeking the requested time.
-    }
-  }
-
-  const context: VideoContext = {
-    inputPath,
-    outputPath,
-    tmpDir,
-    params: { ...params },
-    isImageOutput,
-    isThumbnail,
-    duration,
-    defaults: run.defaults,
-  };
-
-  let overlay: StagedSource | undefined;
-  let completed = false;
-
-  try {
-    if (context.params.overlayPath) {
-      overlay = await stageSource(run.storage, run.paths, context.params.overlayPath);
-      context.params.overlayPath = overlay.path;
-    }
-
-    // Order matters: thumbnail extraction or trimming first, auto-downscale, resize, then quality
-    const builder = new VideoCommandBuilder(context, run.settings);
-    await builder.apply(
-      applyThumbnailExtraction,
-      applyTrimming,
-      applyAutoDownscale,
-      applyResize,
-      applyOverlay,
-      applyQuality,
-      // After quality: its audioCodec("copy") would drop the filter.
-      applyVolume,
-    );
-
-    if (keepOutput) {
-      const filePath = await builder.executeToFile(onProgress);
-      completed = true;
-      return {
-        outputPath: filePath,
-        cleanup: async () => {
-          await unlink(filePath).catch(() => {});
-          try {
-            await rmdir(tmpDir);
-          } catch {
-            // Already gone or a staged overlay still lives there.
-          }
-        },
-      };
-    }
-
-    let buffer = await builder.execute(onProgress);
-
-    if (needsSharpConversion) {
-      const qualityValue =
-        params.quality !== undefined
-          ? typeof params.quality === "string"
-            ? parseInt(params.quality, 10)
-            : params.quality
-          : 80;
-      buffer = await convertWithSharp(
-        buffer,
-        normalizeFormat(format),
-        qualityValue,
-      );
-    }
-
-    completed = true;
-    return { buffer };
-  } finally {
-    await overlay?.cleanup();
-    if (!completed) {
-      await unlink(outputPath).catch(() => {});
-      try {
-        await rmdir(tmpDir);
-      } catch {
-        // Already gone.
-      }
-    }
-  }
-}
-
 export const transformVideo = async (
   inputPath: string,
   params: VideoTransformParams,
   run: VideoRun,
   onProgress?: (progress: EncodeProgress) => void,
 ): Promise<Buffer> => {
-  const result = await runVideoPipeline(inputPath, params, run, onProgress, false);
-  return result.buffer!;
+  const { builder, overlay, format, needsSharpConversion } = await prepareEncode(inputPath, params, run);
+
+  try {
+    let buffer = await builder.execute(onProgress);
+
+    // Post-process with sharp if needed (e.g. JPEG → WebP/AVIF/PNG)
+    if (needsSharpConversion) {
+      buffer = await convertThumbnail(buffer, format, params);
+    }
+
+    return buffer;
+  } finally {
+    await overlay?.cleanup();
+  }
 };
 
-/**
- * Encodes a video to a temporary file and lets the caller stream it to its
- * destination. The 300 MB buffer of a large transcode never enters the heap.
- * `cleanup()` removes the file and its temp directory; call it after upload.
- */
 export const transformVideoToFile = async (
   inputPath: string,
   params: VideoTransformParams,
   run: VideoRun,
   onProgress?: (progress: EncodeProgress) => void,
 ): Promise<{ filePath: string; cleanup: () => Promise<void> }> => {
-  const result = await runVideoPipeline(inputPath, params, run, onProgress, true);
-  return { filePath: result.outputPath!, cleanup: result.cleanup! };
+  const { builder, tmpDir, overlay, format, needsSharpConversion } = await prepareEncode(inputPath, params, run);
+  const cleanup = () => rm(tmpDir, { recursive: true, force: true });
+
+  try {
+    let filePath = await builder.executeToFile(onProgress);
+
+    if (needsSharpConversion) {
+      const converted = `${filePath.slice(0, -extname(filePath).length)}.${normalizeFormat(format)}`;
+      await writeFile(converted, await convertThumbnail(await readFile(filePath), format, params));
+      filePath = converted;
+    }
+
+    return { filePath, cleanup };
+  } catch (error) {
+    await cleanup();
+    throw error;
+  } finally {
+    await overlay?.cleanup();
+  }
 };

@@ -9,6 +9,8 @@ import {
   isDashboardTraffic,
   isDelivered,
   axiomRows,
+  blockedSince,
+  withoutTransform,
 } from "./delivery-log.js";
 
 // Bytes delivered, or nothing charged.
@@ -100,6 +102,12 @@ assert.deepEqual(
 );
 assert.equal(rows[0].user_id, "user_1");
 assert.deepEqual(axiomRows("user_1", 42, [hit, failed], [thumbQuiet]), rows);
+
+// The transform reaches Axiom, never storage.
+const sized = deliveryEvent({ ...base, cache: "MISS", status: 202, transform: "w_400,c_fill" });
+assert.equal(axiomRows("u", 1, [sized], [])[0].transform, "w_400,c_fill");
+assert.equal("transform" in rows[0], false);
+assert.deepEqual(withoutTransform([sized]), [deliveryEvent({ ...base, cache: "MISS", status: 202 })]);
 // A quiet row never carries a charge, even from an event that claims one
 // (an outbox entry written by an older build).
 assert.equal(axiomRows("u", 1, [], [hit])[0].cdn_requests, 0);
@@ -128,3 +136,14 @@ assert.equal(isDashboardTraffic(DASH, null, undefined), false);
 assert.equal(isDashboardTraffic("null", null, DASH), false);
 
 console.log("delivery-log: ok");
+
+// The run of quota refusals the dashboard's bar counts from: opened by the
+// first 402, kept by later ones and by other failures, closed by a delivery.
+{
+  const at = (t: number, s: number, cdn: 0 | 1 = 0) => ({ t, s, cdn });
+  assert.equal(blockedSince(null, at(10, 402)), 10);
+  assert.equal(blockedSince(10, at(20, 402)), 10);
+  assert.equal(blockedSince(10, at(30, 404)), 10);
+  assert.equal(blockedSince(10, at(40, 200, 1)), null);
+  assert.equal(blockedSince(null, at(50, 404)), null);
+}
