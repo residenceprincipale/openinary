@@ -3,7 +3,14 @@ import type { RouteDeps } from "../config/deps";
 import { pathBelowMount } from "./delivery";
 import { cleanStorageKey } from "../url/storage-layout";
 import { serveOriginal } from "./original-response";
+import { contentTypeForExt, extOf } from "../url/media-types";
 import logger, { serializeError } from "../utils/logger";
+
+/**
+ * 30 days for videos: they are heavy, this route sends no ETag to revalidate
+ * with, and an upload never overwrites a path (a new version gets a new URL).
+ */
+const VIDEO_CACHE_CONTROL = "public, max-age=2592000";
 
 /**
  * Originals at the root (`/photos/a.jpg`), inline and range-capable, so a
@@ -21,7 +28,9 @@ export function createRawRoute(deps: RouteDeps) {
 
     return serveOriginal(c, deps, filePath, {
       disposition: "inline",
-      cacheControl: "public, max-age=3600",
+      cacheControl: contentTypeForExt(extOf(filePath)).startsWith("video/")
+        ? VIDEO_CACHE_CONTROL
+        : "public, max-age=3600",
     });
   });
 

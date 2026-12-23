@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Hono } from "hono";
-import { createTransformRoute, enginePathsIn } from "@openinary/core";
+import { createRawRoute, createTransformRoute, enginePathsIn } from "@openinary/core";
 import { sign } from "@openinary/core/url";
 import { createAuthenticatedRoute } from "./authenticated";
 import { createDownloadRoute } from "./download";
@@ -160,4 +160,25 @@ test("/download streams the original from the bucket", async () => {
   assert.equal(response.headers.get("Content-Length"), "20");
   assert.match(response.headers.get("Content-Disposition") ?? "", /^attachment; filename="a.mp4"/);
   assert.equal(await response.text(), "bytes of clips/a.mp4");
+});
+
+test("originals at the root: videos are cached 30 days, the rest an hour", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "raw-cache-"));
+  try {
+    const paths = enginePathsIn(dir);
+    await mkdir(paths.public, { recursive: true });
+    await writeFile(join(paths.public, "clip.MP4"), "0123456789");
+    await writeFile(join(paths.public, "photo.jpg"), "x");
+    const app = new Hono().route("/", createRawRoute({ storage: null, queue: {}, paths } as any));
+    const video = await app.request("/clip.MP4", { headers: { Range: "bytes=0-3" } });
+    assert.equal(video.status, 206);
+    assert.equal(video.headers.get("Cache-Control"), "public, max-age=2592000");
+    const photo = await app.request("/photo.jpg");
+    assert.equal(photo.headers.get("Cache-Control"), "public, max-age=3600");
+    const missing = await app.request("/gone.mp4");
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get("Cache-Control"), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
